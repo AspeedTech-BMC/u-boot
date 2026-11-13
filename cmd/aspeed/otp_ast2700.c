@@ -2995,21 +2995,28 @@ static int otp_test_provision(void)
 	u32 eccbrp_addr, mt_stage_addr;
 	int remaining, chunk;
 	int i, j;
+	int rom_patch_ver;
+	bool rom_patch_ok, hash_ok, otpcal_ok, otppuf_ok, read_failed;
+	struct {
+		const char *name;
+		bool ok;
+	} tests[4];
+	bool all_ok;
 
 	/* Check ROM patch version */
-	int rom_patch_ver = readl(OTP_ROM_PATCH_VERSION_ADDR);
-
-	if (rom_patch_ver != OTP_ROM_PATCH_V9) {
+	rom_patch_ver = readl(OTP_ROM_PATCH_VERSION_ADDR);
+	rom_patch_ok = (rom_patch_ver == OTP_ROM_PATCH_V9);
+	if (rom_patch_ok)
+		printf("ROM patch version v9 detected\n");
+	else
 		printf("ROM patch version mismatch: 0x%x, expected v9 (0x%x)\n",
 		       rom_patch_ver, OTP_ROM_PATCH_V9);
-		return OTP_FAILURE;
-	}
-	printf("ROM patch version v9 detected\n");
 
 	eccbrp_addr = STRAP_REGION_START_ADDR + OTPSTRAP_ECCBRP_W_OFFSET;
 	mt_stage_addr = STRAP_REGION_START_ADDR + OTPSTRAP_MT_STAGE_W_OFFSET;
 
 	/* SHA384 over OTPROM~OTPSEC (all regions except OTPCAL and OTPPUF) */
+	read_failed = false;
 	sha384_starts(&ctx);
 	i = ROM_REGION_START_ADDR;
 	remaining = SEC_REGION_END_ADDR - ROM_REGION_START_ADDR;
@@ -3017,7 +3024,8 @@ static int otp_test_provision(void)
 		chunk = remaining > ARRAY_SIZE(buf) ? ARRAY_SIZE(buf) : remaining;
 		if (otp_read_multi(i, buf, chunk) != OTP_SUCCESS) {
 			printf("OTP read failed at offset 0x%x\n", i);
-			return OTP_FAILURE;
+			read_failed = true;
+			break;
 		}
 
 		/* Capture, then mask out before hashing - see comment above
@@ -3036,28 +3044,36 @@ static int otp_test_provision(void)
 		i += chunk;
 		remaining -= chunk;
 	}
-	sha384_finish(&ctx, digest);
 
-	if (memcmp(otp_rompatch_v9_hash, digest, SHA384_SUM_LEN) != 0) {
-		printf("OTP hash mismatch (OTPROM~OTPSEC)\n");
-		printf("expected digest:\n");
-		buf_print((u8 *)otp_rompatch_v9_hash, SHA384_SUM_LEN);
-		printf("computed digest:\n");
-		buf_print(digest, SHA384_SUM_LEN);
-		return OTP_FAILURE;
+	if (read_failed) {
+		hash_ok = false;
+	} else {
+		sha384_finish(&ctx, digest);
+
+		hash_ok = (memcmp(otp_rompatch_v9_hash, digest, SHA384_SUM_LEN) == 0);
+		if (hash_ok) {
+			printf("OTPROM~OTPSEC hash check passed\n");
+			otp_print_strap_eccbrp(strap_eccbrp);
+			otp_print_strap_mt_stage(strap_mt_stage);
+		} else {
+			printf("OTP hash mismatch (OTPROM~OTPSEC)\n");
+			printf("expected digest:\n");
+			buf_print((u8 *)otp_rompatch_v9_hash, SHA384_SUM_LEN);
+			printf("computed digest:\n");
+			buf_print(digest, SHA384_SUM_LEN);
+		}
 	}
-	printf("OTPROM~OTPSEC hash check passed\n");
-	otp_print_strap_eccbrp(strap_eccbrp);
-	otp_print_strap_mt_stage(strap_mt_stage);
 
 	/* OTPCAL per-field validation */
+	otpcal_ok = true;
 	i = 0;
 	remaining = 0x292;
-	while (remaining > 0) {
+	while (remaining > 0 && otpcal_ok) {
 		chunk = remaining > ARRAY_SIZE(buf) ? ARRAY_SIZE(buf) : remaining;
 		if (otp_read_multi(CAL_REGION_START_ADDR + i, buf, chunk) != OTP_SUCCESS) {
 			printf("OTPCAL read failed at offset 0x%x\n", i);
-			return OTP_FAILURE;
+			otpcal_ok = false;
+			break;
 		}
 
 		for (j = 0; j < chunk; j++, i++) {
@@ -3065,7 +3081,8 @@ static int otp_test_provision(void)
 				if (buf[j] != 0) {
 					printf("OTPCAL[0x%03x] should be zero but is 0x%04x\n",
 					       i, buf[j]);
-					return OTP_FAILURE;
+					otpcal_ok = false;
+					break;
 				}
 			} else if ((i >= 0x12 && i <= 0x2a) ||
 				   i == 0x36 ||
@@ -3074,36 +3091,61 @@ static int otp_test_provision(void)
 				   (i >= 0x262 && i <= 0x291)) {
 				if (buf[j] == 0) {
 					printf("OTPCAL[0x%03x] should be non-zero but is 0\n", i);
-					return OTP_FAILURE;
+					otpcal_ok = false;
+					break;
 				}
 			}
 		}
 
 		remaining -= chunk;
 	}
-	printf("OTPCAL region is valid\n");
+	if (otpcal_ok)
+		printf("OTPCAL region is valid\n");
 
 	/* OTPPUF: each 4-byte chunk must be non-zero */
+	otppuf_ok = true;
 	i = 0;
 	remaining = OTP_SWPUF_REGION_SIZE;
-	while (remaining > 0) {
+	while (remaining > 0 && otppuf_ok) {
 		chunk = remaining > ARRAY_SIZE(buf) ? ARRAY_SIZE(buf) : remaining;
 		if (otp_read_multi(SW_PUF_REGION_START_ADDR + i, buf, chunk) != OTP_SUCCESS) {
 			printf("OTPPUF read failed at offset 0x%x\n", i);
-			return OTP_FAILURE;
+			otppuf_ok = false;
+			break;
 		}
 
 		for (j = 0; j + 1 < chunk; j += 2) {
 			if (buf[j] == 0 && buf[j + 1] == 0) {
 				printf("OTPPUF has zero 4-byte chunk at offset 0x%x\n", i + j);
-				return OTP_FAILURE;
+				otppuf_ok = false;
+				break;
 			}
 		}
 
 		i += chunk;
 		remaining -= chunk;
 	}
-	printf("OTPPUF region is valid\n");
+	if (otppuf_ok)
+		printf("OTPPUF region is valid\n");
+
+	tests[0].name = "ROM patch version";
+	tests[0].ok = rom_patch_ok;
+	tests[1].name = "OTPROM~OTPSEC hash";
+	tests[1].ok = hash_ok;
+	tests[2].name = "OTPCAL region";
+	tests[2].ok = otpcal_ok;
+	tests[3].name = "OTPPUF region";
+	tests[3].ok = otppuf_ok;
+
+	all_ok = true;
+	printf("\n=== OTP Provision Test Summary ===\n");
+	for (i = 0; i < ARRAY_SIZE(tests); i++) {
+		printf("  %-24s %s\n", tests[i].name, tests[i].ok ? "PASS" : "FAIL");
+		all_ok = all_ok && tests[i].ok;
+	}
+
+	if (!all_ok)
+		return OTP_FAILURE;
 
 	printf("This chip is provisioned successfully !!!\n");
 
