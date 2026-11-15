@@ -2400,7 +2400,8 @@ static void otp_prog_check_wp(const char *region_name, bool protected, bool skip
 	}
 }
 
-static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_wp)
+static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_wp,
+			  u32 region_filter)
 {
 	struct otp_image_layout image_layout;
 	struct otpstrap_status otpstrap[32];
@@ -2411,6 +2412,12 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	u8 *checksum;
 	u8 *buf;
 	bool wp_bypassed = false;
+	/*
+	 * Which OTP_INC_* bits to act on: the image's own set by default, or
+	 * just region_filter (one bit) when the caller asked to program only
+	 * that region out of a multi-region image.
+	 */
+	u32 regions;
 
 	otp_header = map_physmem(addr, sizeof(struct otp_header), MAP_WRBACK);
 	if (!otp_header) {
@@ -2435,6 +2442,15 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	if (strcmp(OTP_MAGIC, (char *)otp_header->otp_magic) != 0) {
 		otp_err("OTP prog: image is invalid");
 		return OTP_FAILURE;
+	}
+
+	regions = otp_header->image_info;
+	if (region_filter) {
+		if (!(regions & region_filter)) {
+			otp_err("OTP prog: image does not include the requested region");
+			return OTP_FAILURE;
+		}
+		regions = region_filter;
 	}
 
 	image_layout.rom_length = OTP_REGION_SIZE(otp_header->rom_info);
@@ -2490,15 +2506,15 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	}
 
 	ret = 0;
-	if (otp_header->image_info & OTP_INC_ROM)
+	if (regions & OTP_INC_ROM)
 		otp_prog_check_wp("rom", info_cb.pro_sts.fields.w_prot_rom, skip_wp, &ret,
 				  &wp_bypassed);
 
-	if (otp_header->image_info & OTP_INC_CONFIG)
+	if (regions & OTP_INC_CONFIG)
 		otp_prog_check_wp("config", info_cb.pro_sts.fields.w_prot_conf, skip_wp, &ret,
 				  &wp_bypassed);
 
-	if (otp_header->image_info & OTP_INC_STRAP) {
+	if (regions & OTP_INC_STRAP) {
 		otp_prog_check_wp("strap", info_cb.pro_sts.fields.w_prot_strap, skip_wp, &ret,
 				  &wp_bypassed);
 
@@ -2510,11 +2526,11 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 			ret = -1;
 	}
 
-	if (otp_header->image_info & OTP_INC_STRAP_EXT)
+	if (regions & OTP_INC_STRAP_EXT)
 		otp_prog_check_wp("strap extension", info_cb.pro_sts.fields.w_prot_strap_ext,
 				  skip_wp, &ret, &wp_bypassed);
 
-	if (otp_header->image_info & OTP_INC_CALIPTRA)
+	if (regions & OTP_INC_CALIPTRA)
 		otp_prog_check_wp("caliptra", info_cb.pro_sts.fields.w_prot_cal, skip_wp, &ret,
 				  &wp_bypassed);
 
@@ -2530,56 +2546,56 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	}
 
 	if (!nconfirm) {
-		if (otp_header->image_info & OTP_INC_ROM) {
+		if (regions & OTP_INC_ROM) {
 			printf("\nOTP ROM region :\n");
 			if (otp_print_rom_image(&image_layout) < 0) {
 				otp_err("OTP prog: print rom error, please check");
 				return OTP_FAILURE;
 			}
 		}
-		if (otp_header->image_info & OTP_INC_RBP) {
+		if (regions & OTP_INC_RBP) {
 			printf("\nOTP RBP region :\n");
 			if (otp_print_rbp_image(&image_layout) < 0) {
 				otp_err("OTP prog: print rbp error, please check");
 				return OTP_FAILURE;
 			}
 		}
-		if (otp_header->image_info & OTP_INC_SECURE) {
+		if (regions & OTP_INC_SECURE) {
 			printf("\nOTP secure region :\n");
 			if (otp_print_secure_image(&image_layout) < 0) {
 				otp_err("OTP prog: print secure error, please check");
 				return OTP_FAILURE;
 			}
 		}
-		if (otp_header->image_info & OTP_INC_CONFIG) {
+		if (regions & OTP_INC_CONFIG) {
 			printf("\nOTP configuration region :\n");
 			if (otp_print_conf_image(&image_layout) < 0) {
 				otp_err("OTP prog: print config error, please check");
 				return OTP_FAILURE;
 			}
 		}
-		if (otp_header->image_info & OTP_INC_STRAP) {
+		if (regions & OTP_INC_STRAP) {
 			printf("\nOTP strap region :\n");
 			if (otp_print_strap_image(&image_layout) < 0) {
 				otp_err("OTP prog: print strap error, please check");
 				return OTP_FAILURE;
 			}
 		}
-		if (otp_header->image_info & OTP_INC_STRAP_EXT) {
+		if (regions & OTP_INC_STRAP_EXT) {
 			printf("\nOTP strap extension region :\n");
 			if (otp_print_strap_ext_image(&image_layout) < 0) {
 				otp_err("OTP prog: print strap_ext error, please check");
 				return OTP_FAILURE;
 			}
 		}
-		if (otp_header->image_info & OTP_INC_CALIPTRA) {
+		if (regions & OTP_INC_CALIPTRA) {
 			printf("\nOTP caliptra region :\n");
 			if (otp_print_cptra_image(&image_layout) < 0) {
 				otp_err("OTP prog: print caliptra error, please check");
 				return OTP_FAILURE;
 			}
 		}
-		if (otp_header->image_info & OTP_INC_USER) {
+		if (regions & OTP_INC_USER) {
 			printf("\nOTP user region :\n");
 			if (otp_print_user_image(&image_layout) < 0) {
 				otp_err("OTP prog: print user error, please check");
@@ -2594,7 +2610,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 		}
 	}
 
-	if (otp_header->image_info & OTP_INC_ROM) {
+	if (regions & OTP_INC_ROM) {
 		printf("programing rom region ...\n");
 		ret = otp_prog_image_region(&image_layout, OTP_REGION_ROM, force);
 		if (ret) {
@@ -2603,7 +2619,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 		}
 		// printf("Done\n");
 	}
-	if (otp_header->image_info & OTP_INC_RBP) {
+	if (regions & OTP_INC_RBP) {
 		printf("programing rbp region ...\n");
 		ret = otp_prog_image_region(&image_layout, OTP_REGION_RBP, force);
 		if (ret) {
@@ -2612,7 +2628,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 		}
 		// printf("Done\n");
 	}
-	if (otp_header->image_info & OTP_INC_SECURE) {
+	if (regions & OTP_INC_SECURE) {
 		printf("programing secure region ...\n");
 		ret = otp_prog_image_region(&image_layout, OTP_REGION_SECURE, force);
 		if (ret) {
@@ -2621,7 +2637,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 		}
 		//printf("Done\n");
 	}
-	if (otp_header->image_info & OTP_INC_CONFIG) {
+	if (regions & OTP_INC_CONFIG) {
 		printf("programing configuration region ...\n");
 		ret = otp_prog_image_region(&image_layout, OTP_REGION_CONF, force);
 		if (ret != 0) {
@@ -2630,7 +2646,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 		}
 		//printf("Done\n");
 	}
-	if (otp_header->image_info & OTP_INC_STRAP) {
+	if (regions & OTP_INC_STRAP) {
 		printf("programing strap region ...\n");
 		ret = otp_prog_strap_image(&image_layout, otpstrap);
 		if (ret != 0) {
@@ -2639,7 +2655,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 		}
 		//printf("Done\n");
 	}
-	if (otp_header->image_info & OTP_INC_STRAP_EXT) {
+	if (regions & OTP_INC_STRAP_EXT) {
 		printf("programing strap extension region ...\n");
 		ret = otp_prog_strap_ext_image(&image_layout, force);
 		if (ret != 0) {
@@ -2648,7 +2664,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 		}
 		//printf("Done\n");
 	}
-	if (otp_header->image_info & OTP_INC_CALIPTRA) {
+	if (regions & OTP_INC_CALIPTRA) {
 		printf("programing caliptra region ...\n");
 		ret = otp_prog_image_region(&image_layout, OTP_REGION_CALIPTRA, force);
 		if (ret != 0) {
@@ -2657,7 +2673,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 		}
 		//printf("Done\n");
 	}
-	if (otp_header->image_info & OTP_INC_USER) {
+	if (regions & OTP_INC_USER) {
 		printf("programing user region ...\n");
 		ret = otp_prog_image_region(&image_layout, OTP_REGION_USER, force);
 		if (ret != 0) {
@@ -3445,6 +3461,8 @@ static int do_otpprog(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 	int nconfirm = 0;
 	bool force = false;
 	bool skip_wp = false;
+	/* <region>: program only this one OTP_INC_* region out of the image instead of all of it */
+	u32 region_filter = 0;
 	int next = 1;
 
 	while (argc > next) {
@@ -3454,6 +3472,22 @@ static int do_otpprog(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 			force = true;
 		else if (!strcmp(argv[next], "skip-wp"))
 			skip_wp = true;
+		else if (!strcmp(argv[next], "rom"))
+			region_filter = OTP_INC_ROM;
+		else if (!strcmp(argv[next], "rbp"))
+			region_filter = OTP_INC_RBP;
+		else if (!strcmp(argv[next], "conf"))
+			region_filter = OTP_INC_CONFIG;
+		else if (!strcmp(argv[next], "strap"))
+			region_filter = OTP_INC_STRAP;
+		else if (!strcmp(argv[next], "strap-ext"))
+			region_filter = OTP_INC_STRAP_EXT;
+		else if (!strcmp(argv[next], "s-data"))
+			region_filter = OTP_INC_SECURE;
+		else if (!strcmp(argv[next], "cptra"))
+			region_filter = OTP_INC_CALIPTRA;
+		else if (!strcmp(argv[next], "u-data"))
+			region_filter = OTP_INC_USER;
 		else
 			break;
 		next++;
@@ -3465,7 +3499,7 @@ static int do_otpprog(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 	}
 
 	addr = simple_strtoul(argv[next], NULL, 16);
-	ret = otp_prog_image(addr, nconfirm, force, skip_wp);
+	ret = otp_prog_image(addr, nconfirm, force, skip_wp, region_filter);
 
 	if (ret == OTP_SUCCESS)
 		return CMD_RET_SUCCESS;
@@ -4973,8 +5007,8 @@ cleanup:
 static struct cmd_tbl cmd_otp[] = {
 	U_BOOT_CMD_MKENT(version, 1, 0, do_otpver, "", ""),
 	U_BOOT_CMD_MKENT(read, 4, 0, do_otpread, "", ""),
-	U_BOOT_CMD_MKENT(prog, 4, 0, do_otpprog, "", ""),
-	U_BOOT_CMD_MKENT(pb, 7, 0, do_otppb, "", ""),
+	U_BOOT_CMD_MKENT(prog, 6, 0, do_otpprog, "", ""),
+	U_BOOT_CMD_MKENT(pb, 8, 0, do_otppb, "", ""),
 	U_BOOT_CMD_MKENT(patch, 5, 0, do_otppatch, "", ""),
 	U_BOOT_CMD_MKENT(ecc, 5, 0, do_otpecc, "", ""),
 	U_BOOT_CMD_MKENT(info, 3, 0, do_otpinfo, "", ""),
@@ -5133,11 +5167,13 @@ U_BOOT_CMD(otp, 9, 0,  do_ast_otp,
 	   "    (OTPRBP_STRAP_LSB/MSB_BK) when \"final\" is passed, since the value can still change\n"
 	   "    on a later \"strap\" call and the shadow can't be un-set once burned; \"shadow\"/\n"
 	   "    \"no-shadow\" force the shadow mirroring on/off instead of auto-detecting (for testing)\n"
-	   "otp <dev> prog [o] [force] [skip-wp] <addr>\n"
+	   "otp <dev> prog [o] [force] [skip-wp] [rom|rbp|conf|strap|strap-ext|s-data|cptra|u-data] <addr>\n"
 	   "otp <dev> prog: \"o\" skips \"type YES\"; \"force\" overrides the refusal to rewrite an\n"
 	   "    ECC-active region whose existing data conflicts with the image; \"skip-wp\" continues\n"
 	   "    past a region's static write-protect fuse instead of aborting (prints a warning) - it\n"
-	   "    does not affect the separate strap writability check (protected/exhausted bits)\n"
+	   "    does not affect the separate strap writability check (protected/exhausted bits);\n"
+	   "    naming one region only programs that region out of the image instead of every region\n"
+	   "    the image includes (error if the image doesn't include it)\n"
 	   "otp <dev> info key|rbp|conf|strap|strap-ext|rompatch|mt-stage|hsm|prot\n"
 	   "otp <dev> patch prog <dram_addr> <otp_w_offset> <w_count>\n"
 	   "otp <dev> patch enable pre|post <otp_start_w_offset> <w_count>\n"
