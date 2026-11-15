@@ -44,6 +44,19 @@ enum otp_region {
 	OTP_REGION_PUF,
 };
 
+/*
+ * Whether to mirror OTPSTRAP's write-protect words and XOR'd effective
+ * value into the RBP shadow (OTPRBP_STRAP_*_BK) when burning strap
+ * write-protect bits. AUTO follows the running ROM patch version (see
+ * otp_rom_patch_has_strap_shadow()); ON/OFF let "otp pb strap-pro" force
+ * either path for testing.
+ */
+enum otp_strap_shadow_opt {
+	OTP_STRAP_SHADOW_AUTO = 0,
+	OTP_STRAP_SHADOW_ON,
+	OTP_STRAP_SHADOW_OFF,
+};
+
 enum otp_status {
 	OTP_FAILURE = -2,
 	OTP_USAGE = -1,
@@ -207,6 +220,21 @@ static inline u32 otp_prot_fixed_range(u32 start, u32 end)
 #define CAL_FMC_HW_SVN_ADDR		OTPRBP8_ADDR
 #define CAL_RT_HW_SVN_ADDR		OTPRBP10_ADDR
 #define CAL_MANU_ECC_KEY_MASK		OTPRBP18_ADDR
+
+/*
+ * OTPSTRAP shadow (backup) words, in the RBP region - added by ROM patches
+ * newer than v9, see patch_otpstrap_init() in bootmcu_a2's
+ * rom_patch_3_payload.c. At boot, the ROM patch halts if
+ * OTPSTRAP_WR_PROT_LSB/MSB (STRAP words 0/1, OTP 0x420/0x421) don't exactly
+ * match their backup here, so the two must always be burned to the same
+ * value together. The value backup is a snapshot of the XOR'd effective
+ * OTPSTRAP value (see otp_strap_status()), OR'd into
+ * SCU0_HWSTRAP/SCU1_HWSTRAP1 at boot as a strap recovery path.
+ */
+#define OTPRBP_STRAP_WR_PROT_LSB_BK	0x19
+#define OTPRBP_STRAP_WR_PROT_MSB_BK	0x1a
+#define OTPRBP_STRAP_LSB_BK		0x1b
+#define OTPRBP_STRAP_MSB_BK		0x1c
 
 #define OTP_DEVICE_NAME_0		"otp@14c07000"
 #define OTP_DEVICE_NAME_1		"otp@30c07000"
@@ -1223,10 +1251,34 @@ static int otp_print_conf_info(void)
 	return OTP_SUCCESS;
 }
 
+/*
+ * Reads OTPSTRAP's live write-protect words and its RBP shadow
+ * (OTPRBP_STRAP_*_BK, ROM patches newer than v9). Returns false (all
+ * outputs left at 0) if any of the four words fails to read.
+ */
+static bool otp_read_strap_shadow_status(u16 *wp_lsb, u16 *wp_msb,
+					 u16 *bk_wp_lsb, u16 *bk_wp_msb,
+					 u16 *bk_val_lsb, u16 *bk_val_msb)
+{
+	*wp_lsb = *wp_msb = *bk_wp_lsb = *bk_wp_msb = *bk_val_lsb = *bk_val_msb = 0;
+
+	return !otp_read_strap(0, wp_lsb) && !otp_read_strap(1, wp_msb) &&
+	       !otp_read_rbp(OTPRBP_STRAP_WR_PROT_LSB_BK, bk_wp_lsb) &&
+	       !otp_read_rbp(OTPRBP_STRAP_WR_PROT_MSB_BK, bk_wp_msb) &&
+	       !otp_read_rbp(OTPRBP_STRAP_LSB_BK, bk_val_lsb) &&
+	       !otp_read_rbp(OTPRBP_STRAP_MSB_BK, bk_val_msb);
+}
+
+/* Defined later, alongside the rest of the ROM patch version helpers */
+static bool otp_rom_patch_has_strap_shadow(void);
+
 static void otp_print_strap_info(void)
 {
 	const struct otpstrap_info *strap_info = info_cb.strap_info;
 	struct otpstrap_status strap_status[32];
+	u16 wp_lsb = 0, wp_msb = 0, bk_wp_lsb = 0, bk_wp_msb = 0, bk_val_lsb = 0, bk_val_msb = 0;
+	bool shadow_feature;
+	bool shadow_ok = false;
 	u32 bit_offset;
 	u32 length;
 	u32 otp_value;
@@ -1234,7 +1286,22 @@ static void otp_print_strap_info(void)
 
 	otp_strap_status(strap_status);
 
-	printf("BIT(hex) Value  Remains  Protect  Description\n");
+	/*
+	 * The shadow only exists on ROM patches newer than v9 - on a
+	 * v9-or-earlier/no patch chip, RBP 0x3f9~0x3fc are unrelated to
+	 * OTPSTRAP (whatever else lives there, or unused), so don't print
+	 * anything shadow-related at all rather than show misleading
+	 * "no"/"not burned".
+	 */
+	shadow_feature = otp_rom_patch_has_strap_shadow();
+	if (shadow_feature)
+		shadow_ok = otp_read_strap_shadow_status(&wp_lsb, &wp_msb, &bk_wp_lsb, &bk_wp_msb,
+							 &bk_val_lsb, &bk_val_msb);
+
+	if (shadow_feature)
+		printf("BIT(hex) Value  Remains  Protect  ShdVal  ShdProt Description\n");
+	else
+		printf("BIT(hex) Value  Remains  Protect  Description\n");
 	printf("___________________________________________________________________________________________________\n");
 
 	for (int i = 0; i < info_cb.strap_info_len; i++) {
@@ -1255,6 +1322,12 @@ static void otp_print_strap_info(void)
 			u32 bit_value = strap_status[bit_offset + j].value;
 			u32 bit_protected = strap_status[bit_offset + j].protected;
 			int bit_remain = strap_status[bit_offset + j].remain_times;
+			int abs_bit = bit_offset + j;
+			int shadow_bit = abs_bit % 16;
+			u16 wp_word = abs_bit < 16 ? bk_wp_lsb : bk_wp_msb;
+			u16 val_word = abs_bit < 16 ? bk_val_lsb : bk_val_msb;
+			bool bit_shadowed_prot = shadow_ok && ((wp_word >> shadow_bit) & 0x1);
+			bool bit_shadowed_val = shadow_ok && ((val_word >> shadow_bit) & 0x1);
 
 			printf("0x%-7X", strap_info[i].bit_offset + j);
 			if (bit_value)
@@ -1269,6 +1342,16 @@ static void otp_print_strap_info(void)
 				printf(ANSI_COLOR_BOLD "0x%-7X" ANSI_COLOR_RESET, bit_protected);
 			else
 				printf("0x%-7X", bit_protected);
+			if (shadow_feature) {
+				if (bit_shadowed_val)
+					printf(ANSI_COLOR_BOLD "%-8s" ANSI_COLOR_RESET, "yes");
+				else
+					printf("%-8s", "no");
+				if (bit_shadowed_prot)
+					printf(ANSI_COLOR_BOLD "%-8s" ANSI_COLOR_RESET, "yes");
+				else
+					printf("%-8s", "no");
+			}
 			if (strap_info[i].value == OTP_REG_RESERVED) {
 				printf(" Reserved\n");
 				continue;
@@ -1287,6 +1370,27 @@ static void otp_print_strap_info(void)
 				printf("| \"\n");
 		}
 	}
+
+	if (!shadow_feature)
+		return;
+
+	printf("\nOTPSTRAP shadow (RBP 0x%x~0x%x, ROM patch newer than v9):\n",
+	       RBP_REGION_START_ADDR + OTPRBP_STRAP_WR_PROT_LSB_BK,
+	       RBP_REGION_START_ADDR + OTPRBP_STRAP_MSB_BK);
+	if (!shadow_ok) {
+		printf("  OTP read failed - cannot determine shadow status\n");
+	} else if (bk_wp_lsb == 0 && bk_wp_msb == 0) {
+		printf("  Not burned yet (wr_prot shadow is all-zero)\n");
+	} else if (bk_wp_lsb != wp_lsb || bk_wp_msb != wp_msb) {
+		printf(ANSI_COLOR_RED
+		       "  MISMATCH: wr_prot primary 0x%04x%04x != shadow 0x%04x%04x\n",
+		       wp_msb, wp_lsb, bk_wp_msb, bk_wp_lsb);
+		printf("  - next boot's ROM patch will halt" ANSI_COLOR_RESET "\n");
+	} else {
+		printf("  OK: wr_prot primary 0x%04x%04x matches shadow\n", wp_msb, wp_lsb);
+	}
+	if (shadow_ok)
+		printf("  value shadow snapshot: 0x%04x%04x\n", bk_val_msb, bk_val_lsb);
 }
 
 static int otp_strap_bit_confirm(struct otpstrap_status *otpstrap, int offset, int value, int pbit)
@@ -2081,6 +2185,19 @@ static int otp_prog_image_region(struct otp_image_layout *image_layout, enum otp
 	return OTP_SUCCESS;
 }
 
+/* AUTO follows the running ROM patch version; ON/OFF force either path. */
+static bool otp_strap_shadow_resolve(enum otp_strap_shadow_opt opt)
+{
+	switch (opt) {
+	case OTP_STRAP_SHADOW_ON:
+		return true;
+	case OTP_STRAP_SHADOW_OFF:
+		return false;
+	default:
+		return otp_rom_patch_has_strap_shadow();
+	}
+}
+
 static int otp_prog_strap_image(struct otp_image_layout *image_layout,
 				struct otpstrap_status *otpstrap)
 {
@@ -2643,6 +2760,41 @@ static int otp_get_rom_patch_version(u32 *version)
 	*version = readl(OTP_ROM_PATCH_VERSION_ADDR);
 
 	return 0;
+}
+
+/*
+ * Highest ROM patch version using the pre-shadow OTPSTRAP layout (no RBP
+ * backup words, see OTP_ROM_PATCH_V9 above) - anything newer adds the
+ * OTPSTRAP shadow in the RBP region (OTPRBP_STRAP_*_BK, see
+ * patch_otpstrap_init() in bootmcu_a2's rom_patch_3_payload.c).
+ */
+#define OTP_ROM_PATCH_LEGACY_VER_MAX	9
+
+/*
+ * False for any version at or below OTP_ROM_PATCH_LEGACY_VER_MAX, true for
+ * anything newer. A2 packs the version as ASCII ("v9" = 0x3976, two-digit
+ * versions like "v11" = 0x313176, ...) little-endian into the register, so
+ * this parses the digits after 'v' instead of hardcoding one constant per
+ * version. Anything else - no patch, a read failure, A1's non-ASCII
+ * encoding, or an unrecognized pattern - is treated as being at or below
+ * OTP_ROM_PATCH_LEGACY_VER_MAX (no shadow).
+ */
+static bool otp_rom_patch_has_strap_shadow(void)
+{
+	char ver_str[5] = { 0 };
+	u32 ver;
+	int ver_num;
+
+	if (info_cb.version != OTP_AST2700_A2)
+		return false;
+
+	if (otp_get_rom_patch_version(&ver) || ver == 0 || (ver & 0xff) != 'v')
+		return false;
+
+	memcpy(ver_str, &ver, sizeof(ver));
+	ver_num = simple_strtoul(ver_str + 1, NULL, 10);
+
+	return !(ver_num <= OTP_ROM_PATCH_LEGACY_VER_MAX);
 }
 
 static void otp_print_rom_patch_version(void)
@@ -3424,6 +3576,94 @@ static int otp_pb_check_repeat(int mode, int otp_w_offset, bool force)
 }
 
 /*
+ * Mirrors OTPSTRAP's write-protect words (0x420/0x421) into their RBP
+ * shadow (OTPRBP_STRAP_WR_PROT_LSB/MSB_BK) - the ROM patch halts the next
+ * boot if primary and shadow ever disagree, so the two must always match.
+ * Only called at strap-pro time (see caller).
+ *
+ * No ECC check: RBP's ecc_supported is hardcoded false, so it's always a
+ * no-op here.
+ */
+static int otp_prog_strap_wrprot_shadow(int nconfirm, bool debug)
+{
+	u16 wp_lsb, wp_msb;
+	int ret;
+
+	if (otp_read_strap(0, &wp_lsb) || otp_read_strap(1, &wp_msb)) {
+		otp_err("OTP strap shadow: failed to read OTPSTRAP write-protect words");
+		return OTP_FAILURE;
+	}
+
+	printf("The following RBP shadow words will be programmed:\n");
+	printf("  OTPRBP0x%x (wr_prot lsb) = 0x%04x\n", OTPRBP_STRAP_WR_PROT_LSB_BK, wp_lsb);
+	printf("  OTPRBP0x%x (wr_prot msb) = 0x%04x\n", OTPRBP_STRAP_WR_PROT_MSB_BK, wp_msb);
+
+	/*
+	 * Confirm once for the whole batch - otp_prog_data()'s own per-call
+	 * confirm would otherwise prompt a second time right after the
+	 * strap-pro write's own prompt, for what is really one operation.
+	 */
+	if (!nconfirm) {
+		printf("type \"YES\" (no quotes) to continue:\n");
+		if (!confirm_yesno()) {
+			printf(" Aborting\n");
+			return OTP_FAILURE;
+		}
+	}
+
+	ret = otp_prog_data(OTP_REGION_RBP, OTPRBP_STRAP_WR_PROT_LSB_BK, 0, wp_lsb, 1, debug);
+	if (!ret)
+		ret = otp_prog_data(OTP_REGION_RBP, OTPRBP_STRAP_WR_PROT_MSB_BK, 0, wp_msb, 1,
+				    debug);
+
+	return ret;
+}
+
+/*
+ * Mirrors OTPSTRAP's current XOR'd effective value into the RBP value
+ * shadow (OTPRBP_STRAP_LSB/MSB_BK). Called after "otp pb strap" writes a
+ * strap value bit, when this chip's ROM patch keeps an RBP shadow.
+ *
+ * No ECC check: RBP's ecc_supported is hardcoded false, so it's always a
+ * no-op here.
+ */
+static int otp_prog_strap_value_shadow(int nconfirm, bool debug)
+{
+	struct otpstrap_status otpstrap[32];
+	u16 val_lsb = 0, val_msb = 0;
+	int ret;
+
+	otp_strap_status(otpstrap);
+	for (int i = 0; i < 16; i++)
+		val_lsb |= otpstrap[i].value << i;
+	for (int i = 16; i < 32; i++)
+		val_msb |= otpstrap[i].value << (i - 16);
+
+	printf("The following RBP shadow words will be programmed:\n");
+	printf("  OTPRBP0x%x (value lsb) = 0x%04x\n", OTPRBP_STRAP_LSB_BK, val_lsb);
+	printf("  OTPRBP0x%x (value msb) = 0x%04x\n", OTPRBP_STRAP_MSB_BK, val_msb);
+
+	/*
+	 * Confirm once for the whole batch - otp_prog_data()'s own per-call
+	 * confirm would otherwise prompt a second time right after the
+	 * strap write's own prompt, for what is really one operation.
+	 */
+	if (!nconfirm) {
+		printf("type \"YES\" (no quotes) to continue:\n");
+		if (!confirm_yesno()) {
+			printf(" Aborting\n");
+			return OTP_FAILURE;
+		}
+	}
+
+	ret = otp_prog_data(OTP_REGION_RBP, OTPRBP_STRAP_LSB_BK, 0, val_lsb, 1, debug);
+	if (!ret)
+		ret = otp_prog_data(OTP_REGION_RBP, OTPRBP_STRAP_MSB_BK, 0, val_msb, 1, debug);
+
+	return ret;
+}
+
+/*
  * Both STRAP_EXT and STRAP_EXT_VLD support ECC, so programming the same
  * word more than once would corrupt its parity. For a caller who wants to
  * set several bits in the same word but doesn't already know its final
@@ -3572,6 +3812,16 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 	int ret;
 	/* "force": force past otp_pb_check_repeat()'s incremental-program ECC warning */
 	bool force = false;
+	/* "shadow"/"no-shadow": override auto-detect for "strap"/"strap-pro"'s RBP shadow burn */
+	enum otp_strap_shadow_opt shadow_opt = OTP_STRAP_SHADOW_AUTO;
+	/*
+	 * "final": "otp pb strap" only mirrors the bit into the RBP value
+	 * shadow when this is passed - a bit's XOR'd value can still flip
+	 * again on a later "otp pb strap" call, and the shadow can't be
+	 * un-set once burned, so only commit it once the caller says this
+	 * value is done changing.
+	 */
+	bool final = false;
 
 	if (argc >= 2 && !strcmp(argv[1], "strap-ext")) {
 		int next = 2;
@@ -3623,7 +3873,7 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 		goto end;
 	}
 
-	if (argc != 3 && argc != 4 && argc != 5 && argc != 6 && argc != 7) {
+	if (argc != 3 && argc != 4 && argc != 5 && argc != 6 && argc != 7 && argc != 8) {
 		printf("%s: argc:%d\n", __func__, argc);
 		return CMD_RET_USAGE;
 	}
@@ -3658,16 +3908,29 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 	argc--;
 	argv++;
 
-	while (argc > 0 && (!strcmp(argv[0], "o") || !strcmp(argv[0], "force"))) {
+	while (argc > 0 && (!strcmp(argv[0], "o") || !strcmp(argv[0], "force") ||
+			    !strcmp(argv[0], "shadow") || !strcmp(argv[0], "no-shadow") ||
+			    !strcmp(argv[0], "final"))) {
 		if (!strcmp(argv[0], "o"))
 			nconfirm = 1;
-		else
+		else if (!strcmp(argv[0], "force"))
 			force = true;
+		else if (!strcmp(argv[0], "shadow"))
+			shadow_opt = OTP_STRAP_SHADOW_ON;
+		else if (!strcmp(argv[0], "no-shadow"))
+			shadow_opt = OTP_STRAP_SHADOW_OFF;
+		else
+			final = true;
 		argc--;
 		argv++;
 	}
 
 	if (mode == OTP_REGION_STRAP) {
+		if (argc != 2) {
+			otp_err("otp pb strap%s: bad argc %d", otpstrap_prot ? "-pro" : "", argc);
+			return CMD_RET_USAGE;
+		}
+
 		bit_offset = simple_strtoul(argv[0], NULL, 16);
 		value = simple_strtoul(argv[1], NULL, 16);
 		if (bit_offset >= 32) {
@@ -3722,6 +3985,11 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 		goto end;
 
 	} else {
+		if (argc != 3) {
+			otp_err("otp pb: bad argc %d", argc);
+			return CMD_RET_USAGE;
+		}
+
 		otp_addr = simple_strtoul(argv[0], NULL, 16);
 		bit_offset = simple_strtoul(argv[1], NULL, 16);
 		value = simple_strtoul(argv[2], NULL, 16);
@@ -3757,6 +4025,22 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 
 	} else if (mode == OTP_REGION_STRAP) {
 		if (otpstrap_prot) {
+			otp_strap_status(otpstrap);
+
+			/*
+			 * On a chip whose ROM patch keeps an RBP shadow, a strap bit
+			 * that already reads 1 is already covered by the shadow's
+			 * own wr_prot-consistency guarantee - bypass programming
+			 * the write-protect bit itself rather than burn it anyway.
+			 */
+			if (otp_strap_shadow_resolve(shadow_opt) &&
+			    otpstrap[bit_offset].value == 1) {
+				printf("OTPSTRAP[0x%x] is already 1 and this chip's ROM patch keeps an RBP shadow - bypassing write-protect programming.\n",
+				       bit_offset);
+				ret = OTP_SUCCESS;
+				goto end;
+			}
+
 			if (bit_offset < 16) {
 				otp_addr = 0;
 			} else {
@@ -3768,6 +4052,11 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 			otp_strap_status(otpstrap);
 
 			ret = otp_strap_bit_confirm(&otpstrap[bit_offset], bit_offset, value, 0);
+			if (ret == OTP_PROG_SKIP) {
+				/* Value already matches - a no-op, not a failure. */
+				ret = OTP_SUCCESS;
+				goto end;
+			}
 			if (ret != OTP_SUCCESS)
 				return ret;
 
@@ -3806,6 +4095,14 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 		goto end;
 
 	ret = otp_prog_data(mode, otp_addr, bit_offset, value, nconfirm, true);
+
+	if (ret == OTP_SUCCESS && mode == OTP_REGION_STRAP &&
+	    otp_strap_shadow_resolve(shadow_opt)) {
+		if (otpstrap_prot)
+			ret = otp_prog_strap_wrprot_shadow(nconfirm, true);
+		else if (final)
+			ret = otp_prog_strap_value_shadow(nconfirm, true);
+	}
 
 end:
 	if (ret == OTP_SUCCESS)
@@ -4823,12 +5120,19 @@ U_BOOT_CMD(otp, 9, 0,  do_ast_otp,
 	   "otp <dev> read <region>: omitting <otp_w_offset>/<w_count> dumps that whole region\n"
 	   "otp <dev> read all (dumps every OTP word except HW PUF)\n"
 	   "otp <dev> pb rbp|conf|u-data|s-data|cptra [o] [force] <otp_w_offset> <bit_offset> <value>\n"
-	   "otp <dev> pb strap|strap-pro [o] <bit_offset> <value>\n"
+	   "otp <dev> pb strap [o] [final] [shadow|no-shadow] <bit_offset> <value>\n"
+	   "otp <dev> pb strap-pro [o] [shadow|no-shadow] <bit_offset> <value>\n"
 	   "otp <dev> pb strap-ext-vld all [o] [force]\n"
 	   "otp <dev> pb strap-ext|strap-ext-vld [o] [force] (interactive: enter bit offsets one at a time, \"end\" to finish)\n"
 	   "otp <dev> pb strap-ext|strap-ext-vld [o] [force] <word-aligned bit_offset> <full word value>\n"
 	   "otp <dev> pb: \"o\" skips \"type YES\"; \"force\" overrides the refusal to rewrite an\n"
 	   "    ECC-active word that already has data (rewriting it would corrupt its parity)\n"
+	   "otp <dev> pb strap/strap-pro: on a chip whose ROM patch is newer than v9, also mirrors\n"
+	   "    OTPSTRAP into its RBP shadow - \"strap-pro\" always mirrors the write-protect words\n"
+	   "    (OTPRBP_STRAP_WR_PROT_LSB/MSB_BK); \"strap\" only mirrors the current XOR'd value\n"
+	   "    (OTPRBP_STRAP_LSB/MSB_BK) when \"final\" is passed, since the value can still change\n"
+	   "    on a later \"strap\" call and the shadow can't be un-set once burned; \"shadow\"/\n"
+	   "    \"no-shadow\" force the shadow mirroring on/off instead of auto-detecting (for testing)\n"
 	   "otp <dev> prog [o] [force] [skip-wp] <addr>\n"
 	   "otp <dev> prog: \"o\" skips \"type YES\"; \"force\" overrides the refusal to rewrite an\n"
 	   "    ECC-active region whose existing data conflicts with the image; \"skip-wp\" continues\n"
