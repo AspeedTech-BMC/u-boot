@@ -3856,6 +3856,12 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 	 * value is done changing.
 	 */
 	bool final = false;
+	/*
+	 * Set when "otp pb strap"'s requested value already matches: there is
+	 * nothing to burn, but a later "... final" call must still be able to
+	 * reach the shadow-burn step below instead of exiting early.
+	 */
+	bool skip_prog = false;
 
 	if (argc >= 2 && !strcmp(argv[1], "strap-ext")) {
 		int next = 2;
@@ -4087,22 +4093,26 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 
 			ret = otp_strap_bit_confirm(&otpstrap[bit_offset], bit_offset, value, 0);
 			if (ret == OTP_PROG_SKIP) {
-				/* Value already matches - a no-op, not a failure. */
+				/*
+				 * Value already matches - nothing to burn, but
+				 * "final" must still reach the shadow-burn step
+				 * below instead of exiting here.
+				 */
+				skip_prog = true;
 				ret = OTP_SUCCESS;
-				goto end;
-			}
-			if (ret != OTP_SUCCESS)
+			} else if (ret != OTP_SUCCESS) {
 				return ret;
-
-			// assign writable otp address
-			if (bit_offset < 16) {
-				otp_addr = 2 + otpstrap[bit_offset].writeable_option * 2;
 			} else {
-				otp_addr = 3 + otpstrap[bit_offset].writeable_option * 2;
-				bit_offset -= 16;
-			}
+				// assign writable otp address
+				if (bit_offset < 16) {
+					otp_addr = 2 + otpstrap[bit_offset].writeable_option * 2;
+				} else {
+					otp_addr = 3 + otpstrap[bit_offset].writeable_option * 2;
+					bit_offset -= 16;
+				}
 
-			value = 1;
+				value = 1;
+			}
 		}
 
 	} else if (mode == OTP_REGION_USER) {
@@ -4124,11 +4134,13 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 		}
 	}
 
-	ret = otp_pb_check_repeat(mode, otp_addr, force);
-	if (ret)
-		goto end;
+	if (!skip_prog) {
+		ret = otp_pb_check_repeat(mode, otp_addr, force);
+		if (ret)
+			goto end;
 
-	ret = otp_prog_data(mode, otp_addr, bit_offset, value, nconfirm, true);
+		ret = otp_prog_data(mode, otp_addr, bit_offset, value, nconfirm, true);
+	}
 
 	if (ret == OTP_SUCCESS && mode == OTP_REGION_STRAP &&
 	    otp_strap_shadow_resolve(shadow_opt)) {
