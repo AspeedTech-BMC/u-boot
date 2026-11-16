@@ -1121,6 +1121,44 @@ static void otp_strap_status(struct otpstrap_status *otpstrap)
 #endif
 }
 
+/*
+ * Caliptra RBP fields with an aging-resilience backup elsewhere in the RBP
+ * region (ROM patches newer than v9) - see OTPBRP_CPTRA_*_BK in bootmcu_a2's
+ * otp_mem.h. Unlike OTPSTRAP's wr_prot shadow, these are plain 1->0
+ * bit-flip recovery copies (OR'd with the primary on read) - no
+ * consistency requirement, so there's nothing to compare, just a value to
+ * show alongside the primary field's.
+ */
+static const struct {
+	signed char primary_w_offset;
+	signed char backup_w_offset;
+} a2_rbp_shadow_map[] = {
+	{ 3,  0x15 },	/* Caliptra Owner public key hash retire */
+	{ 18, 0x16 },	/* Caliptra Manufacture ECC key mask */
+	{ 19, 0x17 },	/* Caliptra Manufacture LMS key mask */
+};
+
+static int otp_rbp_shadow_offset(int primary_w_offset)
+{
+	for (int i = 0; i < ARRAY_SIZE(a2_rbp_shadow_map); i++) {
+		if (a2_rbp_shadow_map[i].primary_w_offset == primary_w_offset)
+			return a2_rbp_shadow_map[i].backup_w_offset;
+	}
+
+	return -1;
+}
+
+/* Defined later, alongside the rest of the ROM patch version helpers */
+static bool otp_rom_patch_has_strap_shadow(void);
+
+/*
+ * Caliptra's currently selected manufacturing key index, computed by
+ * hardware/firmware from the ECC/LMS key mask fuses above - always
+ * readable regardless of ROM patch version, unlike the OTPSTRAP shadow.
+ */
+#define CAL_SELECTED_ECC_KEY_ADDR	0x100000858UL
+#define CAL_SELECTED_LMS_KEY_ADDR	0x10000085cUL
+
 static int otp_print_rbp_info(void)
 {
 	const struct otprbp_info *rbp_info = info_cb.rbp_info;
@@ -1128,6 +1166,7 @@ static int otp_print_rbp_info(void)
 	u32 w_offset;
 	u32 length;
 	int ret;
+	bool shadow_feature;
 
 	for (int i = 0; i < OTP_RBP_REGION_SIZE; i++) {
 		ret = otp_read_rbp(i, &OTPRBP[i]);
@@ -1137,9 +1176,14 @@ static int otp_print_rbp_info(void)
 		}
 	}
 
+	/* Same ROM-patch-version gate as OTPSTRAP's shadow - not strap-specific. */
+	shadow_feature = otp_rom_patch_has_strap_shadow();
+
 	printf("W     bit-length Description                               Value\n");
 	printf("__________________________________________________________________________\n");
 	for (int i = 0; i < info_cb.rbp_info_len; i++) {
+		int backup_w_offset = -1;
+
 		w_offset = rbp_info[i].w_offset;
 		length = rbp_info[i].length;
 
@@ -1150,7 +1194,27 @@ static int otp_print_rbp_info(void)
 		for (int j = 0; j < (length + 15) / 16; j++)
 			printf("0x%04x ", OTPRBP[w_offset + j]);
 		printf("\n");
+
+		if (shadow_feature)
+			backup_w_offset = otp_rbp_shadow_offset(w_offset);
+		if (backup_w_offset >= 0) {
+			/*
+			 * Same 3 printf() calls as the primary row above, just
+			 * with the backup's own offset and a "(shadow)" label,
+			 * so the value column lines up exactly either way.
+			 */
+			printf("0x%-4X", backup_w_offset);
+			printf("0x%-9X", length);
+			printf("%-40s: ", "  (shadow)");
+			for (int j = 0; j < (length + 15) / 16; j++)
+				printf("0x%04x ", OTPRBP[backup_w_offset + j]);
+			printf("\n");
+		}
 	}
+
+	printf("\nCaliptra selected manufacturing key:\n");
+	printf("  ECC: 0x%x\n", readl((u8 *)CAL_SELECTED_ECC_KEY_ADDR));
+	printf("  LMS: 0x%x\n", readl((u8 *)CAL_SELECTED_LMS_KEY_ADDR));
 
 	return OTP_SUCCESS;
 }
@@ -1268,9 +1332,6 @@ static bool otp_read_strap_shadow_status(u16 *wp_lsb, u16 *wp_msb,
 	       !otp_read_rbp(OTPRBP_STRAP_LSB_BK, bk_val_lsb) &&
 	       !otp_read_rbp(OTPRBP_STRAP_MSB_BK, bk_val_msb);
 }
-
-/* Defined later, alongside the rest of the ROM patch version helpers */
-static bool otp_rom_patch_has_strap_shadow(void);
 
 static void otp_print_strap_info(void)
 {
