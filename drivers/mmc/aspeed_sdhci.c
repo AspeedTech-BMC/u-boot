@@ -19,123 +19,281 @@
 
 #define ASPEED_SDC_PHASE		0xf4
 #define   ASPEED_SDC_S1_PHASE_IN	GENMASK(25, 21)
+#define   ASPEED_SDC_S1_PHASE_IN_SHIFT	21
 #define   ASPEED_SDC_S0_PHASE_IN	GENMASK(20, 16)
 #define   ASPEED_SDC_S0_PHASE_IN_SHIFT	16
 #define   ASPEED_SDC_S0_PHASE_OUT_SHIFT 3
 #define   ASPEED_SDC_S1_PHASE_OUT	GENMASK(15, 11)
+#define   ASPEED_SDC_S1_PHASE_OUT_SHIFT 11
 #define   ASPEED_SDC_S1_PHASE_IN_EN	BIT(10)
 #define   ASPEED_SDC_S1_PHASE_OUT_EN	GENMASK(9, 8)
 #define   ASPEED_SDC_S0_PHASE_OUT	GENMASK(7, 3)
 #define   ASPEED_SDC_S0_PHASE_IN_EN	BIT(2)
 #define   ASPEED_SDC_S0_PHASE_OUT_EN	GENMASK(1, 0)
 #define   ASPEED_SDC_PHASE_MAX		31
+/* each phase field: bits [3:0] tap, bit [4] ASPEED_SDHCI_TAP_PARAM_INVERT_CLK */
+#define   ASPEED_SDC_PHASE_FIELD	GENMASK(4, 0)
+
+/* slot N registers sit at sdc + ASPEED_SDC_SLOT_SIZE * (N + 1) */
+#define ASPEED_SDC_SLOT_SIZE		0x100
 
 #define ASPEED_SDHCI_TAP_PARAM_INVERT_CLK	BIT(4)
 #define ASPEED_SDHCI_NR_TAPS		15
+#define ASPEED_SDHCI_MAX_SWEEPS		10
+/*
+ * 15 taps span half a clock period at 200 MHz (~167 ps/tap), so only at
+ * this clock do the rising- and falling-edge tap ranges join into one
+ * continuous phase circle.
+ */
+#define ASPEED_SDHCI_TAP_HALF_CYCLE_HZ	200000000
+
+/* per-slot fields of the shared ASPEED_SDC_PHASE register */
+struct aspeed_sdc_phase_field {
+	u32 in_shift;
+	u32 out_shift;
+	u32 enable;
+};
+
+#ifdef MMC_SUPPORTS_TUNING
+static const struct aspeed_sdc_phase_field aspeed_sdc_phase_fields[] = {
+	{
+		.in_shift = ASPEED_SDC_S0_PHASE_IN_SHIFT,
+		.out_shift = ASPEED_SDC_S0_PHASE_OUT_SHIFT,
+		.enable = ASPEED_SDC_S0_PHASE_IN_EN | ASPEED_SDC_S0_PHASE_OUT_EN,
+	},
+	{
+		.in_shift = ASPEED_SDC_S1_PHASE_IN_SHIFT,
+		.out_shift = ASPEED_SDC_S1_PHASE_OUT_SHIFT,
+		.enable = ASPEED_SDC_S1_PHASE_IN_EN | ASPEED_SDC_S1_PHASE_OUT_EN,
+	},
+};
+#endif
 
 struct aspeed_sdhci_plat {
 	struct mmc_config cfg;
 	struct mmc mmc;
+	/* parent SD controller, holds ASPEED_SDC_PHASE; NULL = no phase tuning */
+	void __iomem *sdc_regs;
+	const struct aspeed_sdc_phase_field *phase;
 };
 
 #ifdef MMC_SUPPORTS_TUNING
-static int aspeed_execute_tuning(struct mmc *mmc, u8 opcode)
+/*
+ * aspeed_sdhci_find_center_tap - find the midpoint of the widest passing window
+ * @pass:  boolean array [0..total-1], true = tuning passed at this position
+ * @total: number of phase positions (ASPEED_SDHCI_NR_TAPS * 2 = 30)
+ * @wrap:  the tap ranges form a continuous circle (clock at
+ *         ASPEED_SDHCI_TAP_HALF_CYCLE_HZ)
+ *
+ * Phase space layout:
+ *   pos [0..14]  - rising  edge, tap delay 0..14
+ *   pos [15..29] - falling edge, tap delay 0..14
+ *
+ * With @wrap, 15 taps are exactly half a cycle, so rising tap 14 -> falling
+ * tap 0 and falling tap 14 -> rising tap 0 are neighbours and the array is
+ * scanned as a circle. Otherwise the 15 taps cover less than half a cycle,
+ * the two edge ranges are not contiguous and each one is scored on its own.
+ *
+ * The caller guarantees that some, but not all, positions passed.
+ *
+ * Returns a 5-bit phase_bits value:
+ *   bits [3:0] = tap index
+ *   bit  [4]   = ASPEED_SDHCI_TAP_PARAM_INVERT_CLK (set for falling edge)
+ */
+static u32 aspeed_sdhci_find_center_tap(const bool *pass, int total, bool wrap)
 {
-	struct sdhci_host *host = mmc->priv;
-	u32 val, left, right, edge;
-	u32 window, oldwindow = 0, center;
-	u32 in_phase, out_phase, enable_mask, inverted = 0;
-
-	out_phase = sdhci_readl(host, ASPEED_SDC_PHASE) & ASPEED_SDC_S0_PHASE_OUT;
-
-	enable_mask = ASPEED_SDC_S0_PHASE_OUT_EN | ASPEED_SDC_S0_PHASE_IN_EN;
+	int pos, cur_start = -1, cur_len = 0, best_start = 0, best_len = 0;
+	int center_pos, end = wrap ? total * 2 : total;
 
 	/*
-	 * There are two window upon clock rising and falling edge.
-	 * Iterate each tap delay to find the valid window and choose the
-	 * bigger one, set the tap delay at the middle of window.
+	 * With @wrap, double-scan the circular buffer: the second pass detects
+	 * windows that straddle the index-0 wrap-around boundary.
 	 */
-	for (edge = 0; edge < 2; edge++) {
-		if (edge == 1)
-			inverted = ASPEED_SDHCI_TAP_PARAM_INVERT_CLK;
-
-		val = (out_phase | enable_mask | (inverted << ASPEED_SDC_S0_PHASE_IN_SHIFT));
-
-		/* find the left boundary */
-		for (left = 0; left < ASPEED_SDHCI_NR_TAPS + 1; left++) {
-			in_phase = val | (left << ASPEED_SDC_S0_PHASE_IN_SHIFT);
-			sdhci_writel(host, in_phase, ASPEED_SDC_PHASE);
-			if (!mmc_send_tuning(mmc, opcode, NULL))
-				break;
+	for (pos = 0; pos < end; pos++) {
+		/* without @wrap, a window never runs across an edge boundary */
+		if (!wrap && !(pos % ASPEED_SDHCI_NR_TAPS)) {
+			cur_start = -1;
+			cur_len = 0;
 		}
 
-		/* find the right boundary */
-		for (right = left + 1; right < ASPEED_SDHCI_NR_TAPS + 1; right++) {
-			in_phase = val | (right << ASPEED_SDC_S0_PHASE_IN_SHIFT);
-			sdhci_writel(host, in_phase, ASPEED_SDC_PHASE);
-			if (mmc_send_tuning(mmc, opcode, NULL))
-				break;
-		}
-
-		window = right - left;
-		pr_debug("tuning window[%d][%d~%d] = %d\n", edge, left, right, window);
-
-		if (window > oldwindow) {
-			oldwindow = window;
-			center = (((right - 1) + left) / 2) | inverted;
+		if (pass[pos % total]) {
+			if (cur_start < 0)
+				cur_start = pos;
+			cur_len++;
+			if (cur_len > best_len) {
+				best_len = cur_len;
+				best_start = cur_start;
+			}
+		} else {
+			cur_start = -1;
+			cur_len = 0;
 		}
 	}
 
-	val = (out_phase | enable_mask | (center << ASPEED_SDC_S0_PHASE_IN_SHIFT));
-	sdhci_writel(host, val, ASPEED_SDC_PHASE);
+	center_pos = (best_start + best_len / 2) % total;
 
-	pr_debug("input tuning result=%x\n", val);
+	if (center_pos < ASPEED_SDHCI_NR_TAPS)
+		return (u32)center_pos;
 
-	inverted = 0;
-	out_phase = val & ~ASPEED_SDC_S0_PHASE_OUT;
-	in_phase = out_phase;
-	oldwindow = 0;
+	return (u32)(center_pos - ASPEED_SDHCI_NR_TAPS) |
+	       ASPEED_SDHCI_TAP_PARAM_INVERT_CLK;
+}
 
-	for (edge = 0; edge < 2; edge++) {
-		if (edge == 1)
-			inverted = ASPEED_SDHCI_TAP_PARAM_INVERT_CLK;
+/*
+ * aspeed_sdhci_sweep_phase - tune one phase field of ASPEED_SDC_PHASE
+ * @base:  register value to sweep from; only the field at @shift changes,
+ *         so the other direction and the other slot are kept
+ * @shift: shift of the 5-bit phase field being tuned
+ * @val:   returns the register value programmed at the end
+ *
+ * Sweep all 30 positions. A sweep where every position passes has not
+ * found the edges of the window (a marginal phase can pass once), so it
+ * is repeated, up to ASPEED_SDHCI_MAX_SWEEPS times; the first sweep with
+ * a failing position is used.
+ *
+ * Returns 0 with the window center programmed, or -EIO if no position
+ * passed. If every position passed in every sweep there is no window to
+ * center on, so the field keeps its value from @base (the DT
+ * "timing-phase" or an earlier tuning).
+ */
+static int aspeed_sdhci_sweep_phase(struct mmc *mmc, u8 opcode,
+				    void __iomem *phase_reg, u32 base,
+				    u32 shift, const char *name, u32 *val)
+{
+	const int total = ASPEED_SDHCI_NR_TAPS * 2;
+	bool pass[ASPEED_SDHCI_NR_TAPS * 2];
+	u32 cleared, phase_bits;
+	int pos, pass_count = 0, sweep;
+	bool wrap;
 
-		val = (in_phase | enable_mask | (inverted << ASPEED_SDC_S0_PHASE_OUT_SHIFT));
+	cleared = base & ~(ASPEED_SDC_PHASE_FIELD << shift);
 
-		/* find the left boundary */
-		for (left = 0; left < ASPEED_SDHCI_NR_TAPS + 1; left++) {
-			out_phase = val | (left << ASPEED_SDC_S0_PHASE_OUT_SHIFT);
-			sdhci_writel(host, out_phase, ASPEED_SDC_PHASE);
+	for (sweep = 0; sweep < ASPEED_SDHCI_MAX_SWEEPS; sweep++) {
+		pass_count = 0;
+		for (pos = 0; pos < total; pos++) {
+			phase_bits = (pos < ASPEED_SDHCI_NR_TAPS)
+				? (u32)pos
+				: (u32)(pos - ASPEED_SDHCI_NR_TAPS) |
+				  ASPEED_SDHCI_TAP_PARAM_INVERT_CLK;
 
-			if (!mmc_send_tuning(mmc, opcode, NULL))
-				break;
+			writel(cleared | (phase_bits << shift), phase_reg);
+
+			pass[pos] = !mmc_send_tuning(mmc, opcode, NULL);
+			if (pass[pos])
+				pass_count++;
+
+			dev_dbg(mmc->dev, "%s pos=%2d (%s tap%2u) %s\n", name, pos,
+				pos < ASPEED_SDHCI_NR_TAPS ? "rise" : "fall",
+				pos % ASPEED_SDHCI_NR_TAPS,
+				pass[pos] ? "pass" : "fail");
 		}
 
-		/* find the right boundary */
-		for (right = left + 1; right < ASPEED_SDHCI_NR_TAPS + 1; right++) {
-			out_phase = val | (right << ASPEED_SDC_S0_PHASE_OUT_SHIFT);
-			sdhci_writel(host, out_phase, ASPEED_SDC_PHASE);
+		dev_dbg(mmc->dev, "%s phase: sweep %d, %d/%d passed\n",
+			name, sweep, pass_count, total);
 
-			if (mmc_send_tuning(mmc, opcode, NULL))
-				break;
-		}
-
-		window = right - left;
-		pr_debug("tuning window[%d][%d~%d] = %d\n", edge, left, right, window);
-
-		if (window > oldwindow) {
-			oldwindow = window;
-			center = (((right - 1) + left) / 2) | inverted;
-		}
+		if (pass_count < total)
+			break;
 	}
 
-	val = (in_phase | enable_mask | (center << ASPEED_SDC_S0_PHASE_OUT_SHIFT));
-	sdhci_writel(host, val, ASPEED_SDC_PHASE);
+	if (!pass_count) {
+		dev_err(mmc->dev, "%s phase: no position passed tuning\n", name);
+		return -EIO;
+	}
 
-	pr_debug("output tuning result=%x\n", val);
+	if (pass_count == total) {
+		dev_warn(mmc->dev,
+			 "%s phase: all positions passed in %d sweeps, keeping current phase\n",
+			 name, ASPEED_SDHCI_MAX_SWEEPS);
+		*val = base;
+	} else {
+		wrap = mmc->clock >= ASPEED_SDHCI_TAP_HALF_CYCLE_HZ;
+		phase_bits = aspeed_sdhci_find_center_tap(pass, total, wrap);
+		*val = cleared | (phase_bits << shift);
+		dev_dbg(mmc->dev, "%s center: phase_bits=0x%02x wrap=%d\n",
+			name, phase_bits, wrap);
+	}
+
+	writel(*val, phase_reg);
+	dev_dbg(mmc->dev, "%s result: reg=0x%08x\n", name, *val);
+
+	return 0;
+}
+
+static int aspeed_execute_tuning(struct mmc *mmc, u8 opcode)
+{
+	struct aspeed_sdhci_plat *plat = dev_get_plat(mmc->dev);
+	const struct aspeed_sdc_phase_field *f = plat->phase;
+	void __iomem *phase_reg;
+	u32 orig, val;
+	int ret;
+
+	/* no phase register: run with the current phase */
+	if (!plat->sdc_regs)
+		return mmc_send_tuning(mmc, opcode, NULL);
+
+	phase_reg = plat->sdc_regs + ASPEED_SDC_PHASE;
+	orig = readl(phase_reg);
+
+	/*
+	 * Step 1: input phase. Start with the output phase on the falling
+	 * edge (tap 0), as the kernel's aspeed_sdhci_voltage_switch() leaves
+	 * it on the switch to 1.8V signaling: with the output on the rising
+	 * edge, the input sweep can fail at every position.
+	 */
+	val = (orig & ~(ASPEED_SDC_PHASE_FIELD << f->out_shift)) |
+	      (ASPEED_SDHCI_TAP_PARAM_INVERT_CLK << f->out_shift) | f->enable;
+	ret = aspeed_sdhci_sweep_phase(mmc, opcode, phase_reg, val,
+				       f->in_shift, "in ", &val);
+	if (ret)
+		goto restore;
+
+	/* Step 2: output phase, with the tuned input phase */
+	ret = aspeed_sdhci_sweep_phase(mmc, opcode, phase_reg, val,
+				       f->out_shift, "out", &val);
+	if (ret)
+		goto restore;
 
 	return mmc_send_tuning(mmc, opcode, NULL);
+
+restore:
+	/* leave the phase as it was for the fallback to a slower mode */
+	writel(orig, phase_reg);
+	return ret;
 }
+
+#ifdef MMC_SUPPORTS_TUNING
+/*
+ * ASPEED_SDC_PHASE lives in the parent SD controller and holds the phase
+ * fields of all its slots. If it cannot be found, only phase tuning is
+ * disabled; the slot still probes.
+ */
+static void aspeed_sdhci_get_phase_reg(struct udevice *dev,
+				       struct aspeed_sdhci_plat *plat,
+				       void __iomem *slot_regs)
+{
+	void __iomem *sdc_regs = dev_read_addr_ptr(dev_get_parent(dev));
+	uintptr_t offset;
+	unsigned long slot;
+
+	plat->sdc_regs = NULL;
+
+	if (!sdc_regs || !slot_regs || slot_regs <= sdc_regs)
+		goto none;
+
+	offset = (uintptr_t)slot_regs - (uintptr_t)sdc_regs;
+	slot = offset / ASPEED_SDC_SLOT_SIZE - 1;
+	if (offset % ASPEED_SDC_SLOT_SIZE ||
+	    slot >= ARRAY_SIZE(aspeed_sdc_phase_fields))
+		goto none;
+
+	plat->sdc_regs = sdc_regs;
+	plat->phase = &aspeed_sdc_phase_fields[slot];
+	return;
+
+none:
+	dev_warn(dev, "SD controller phase register not found, phase tuning disabled\n");
+}
+#endif
 
 static int aspeed_set_ios_post(struct sdhci_host *host)
 {
@@ -198,6 +356,9 @@ static int aspeed_sdhci_probe(struct udevice *dev)
 
 	host->name = dev->name;
 	host->ioaddr = dev_read_addr_ptr(dev);
+#ifdef MMC_SUPPORTS_TUNING
+	aspeed_sdhci_get_phase_reg(dev, plat, host->ioaddr);
+#endif
 
 	max_clk = clk_get_rate(&clk);
 	if (IS_ERR_VALUE(max_clk)) {
