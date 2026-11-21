@@ -20,6 +20,7 @@ config AST2700_CMD_OTP
 	bool "Support AST2700 OTP utility"
 	depends on CMD_OTP
 	select ASPEED_OTP
+	select SHA384
 	help
 	  Enable cmd support for Aspeed AST2700 OTP utility.
 	  AST2700 OTP utility provides read/program multiple

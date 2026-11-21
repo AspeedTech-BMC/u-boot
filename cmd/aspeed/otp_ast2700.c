@@ -467,7 +467,7 @@ static int otp_read_secure(u32 offset, u16 *data)
  * per-call size limit; the IPC mailbox message does, so chunk at
  * OTP_IPC_READ_MAX_WORDS there to keep round-trips to a minimum.
  */
-static int otp_read_multi(u32 addr, u16 *data, int num)
+int otp_read_multi(u32 addr, u16 *data, int num)
 {
 	int chunk;
 	int ret;
@@ -1247,7 +1247,7 @@ static int otp_print_rbp_info(void)
 }
 
 /* Forward declarations: defined later, alongside the rest of the ECC-over-IPC plumbing */
-static int otp_ecc_get_status(int *status);
+int otp_ecc_get_status(int *status);
 static int otp_get_ecc_policy(u32 region, u32 *ecc_en, u32 *ecc_supported);
 
 static int otp_print_conf_info(void)
@@ -2856,7 +2856,7 @@ static void otp_print_strap_mt_stage(u16 mt_stage)
  * differs between A1 and A2 (see otp_print_rom_patch_version()), so this
  * just hands back whichever backend answered.
  */
-static int otp_get_rom_patch_version(u32 *version)
+int otp_get_rom_patch_version(u32 *version)
 {
 	if (otp_use_ipc())
 		return otp_ipc_get_rom_patch_version(version);
@@ -2967,7 +2967,7 @@ static int otp_print_mt_stage_info(void)
 #define CAL_VENDOR_KEY_HASH_DUAL_HSM	0xddd4b37b
 #define CAL_VENDOR_KEY_HASH_SINGLE_HSM	0x428d18b0
 
-static int otp_print_hsm_info(void)
+int otp_print_hsm_info(void)
 {
 	u16 hash[2];
 	u32 hash_prefix;
@@ -4267,7 +4267,7 @@ static const struct {
  * two ways it can be on: temporarily by software, or latched by a hardware
  * strap that can't be turned back off for the life of the session.
  */
-static int otp_ecc_get_status(int *status)
+int otp_ecc_get_status(int *status)
 {
 	if (otp_use_ipc())
 		return otp_ipc_ecc_get_status(status);
@@ -5116,7 +5116,7 @@ static struct cmd_tbl cmd_otp[] = {
 	U_BOOT_CMD_MKENT(reprog_ecc, 4, 0, do_otpreprog_ecc, "", ""),
 };
 
-static int do_driver_init(int argc, char *const argv[])
+int do_driver_init(int argc, char *const argv[])
 {
 	int index;
 	int ret;
