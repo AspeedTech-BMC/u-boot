@@ -76,6 +76,18 @@ config CMD_ASPEED_ECDSA
 	  Enable commands for exercising the on-chip AST2700 ECDSA engine
 	  (aspeed_ecdsa driver), e.g. forcing a probe and running verify().
 
+config CMD_CPTRA
+	bool "Caliptra utility over BootMCU IPC"
+	depends on ASPEED_AST2700
+	select ASPEED_CPTRA
+	select SHA384
+	default n
+	help
+	  Enable "cptra cert_chain_verify", the U-Boot port of aspeed_app's
+	  "aspeed_cptra <mbox> 25". It reads Caliptra's DPE certificate
+	  chain from BootMCU over IPC and verifies it in software (ECDSA
+	  P-384, SHA-384) up to the ASPEED Root CA.
+
 config CMD_CPTRA_MCI
 	bool "Caliptra-SS MCI mailbox utility"
 	select ASPEED_CPTRA_MCI_MBOX
