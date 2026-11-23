@@ -1159,12 +1159,33 @@ static bool otp_rom_patch_has_strap_shadow(void);
 #define CAL_SELECTED_ECC_KEY_ADDR	0x100000858UL
 #define CAL_SELECTED_LMS_KEY_ADDR	0x10000085cUL
 
+/*
+ * GET_RBP_INFO/struct otp_rbp_info's one field today (native ioctl or its
+ * IPC equivalent) - more fields will join it later as struct otp_rbp_info
+ * grows, same pattern as every other dual-path OTP getter in this file.
+ */
+static int otp_get_rbp_misc_info(u32 *caliptra_owner_key_id)
+{
+	struct otp_rbp_info info;
+	int ret;
+
+	if (otp_use_ipc())
+		return otp_ipc_get_rbp_info(caliptra_owner_key_id);
+
+	ret = misc_ioctl(otp_dev, GET_RBP_INFO, &info);
+	if (!ret)
+		*caliptra_owner_key_id = info.caliptra_owner_key_id;
+
+	return ret;
+}
+
 static int otp_print_rbp_info(void)
 {
 	const struct otprbp_info *rbp_info = info_cb.rbp_info;
 	u16 OTPRBP[OTP_RBP_REGION_SIZE];
 	u32 w_offset;
 	u32 length;
+	u32 owner_key_id;
 	int ret;
 	bool shadow_feature;
 
@@ -1215,6 +1236,12 @@ static int otp_print_rbp_info(void)
 	printf("\nCaliptra selected manufacturing key:\n");
 	printf("  ECC: 0x%x\n", readl((u8 *)CAL_SELECTED_ECC_KEY_ADDR));
 	printf("  LMS: 0x%x\n", readl((u8 *)CAL_SELECTED_LMS_KEY_ADDR));
+
+	ret = otp_get_rbp_misc_info(&owner_key_id);
+	if (ret)
+		otp_err("Failed to read Caliptra owner key id");
+	else
+		printf("Caliptra owner key id: 0x%x\n", owner_key_id);
 
 	return OTP_SUCCESS;
 }
