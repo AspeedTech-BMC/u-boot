@@ -207,3 +207,17 @@ int otp_ipc_get_region_protect(u32 group, u32 *out, u32 count)
 
 	return status;
 }
+
+int otp_ipc_get_rbp_info(u32 *caliptra_owner_key_id)
+{
+	u32 req[8] = {0, OTP_IPC_PACK_OP_COUNT(OTP_IPC_OP_GET_RBP_INFO, 0),
+		      0, 0, 0, 0, 0, 0};
+	u32 resp[8] = {0};
+	int status;
+
+	status = otp_ipc_call(MBOX_OTP_DEVICE_NAME, req, resp);
+	if (status == 0)
+		*caliptra_owner_key_id = resp[1];
+
+	return status;
+}

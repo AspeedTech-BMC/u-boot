@@ -651,6 +651,14 @@ static int aspeed_otp_read_ecc_code(struct udevice *dev, struct otp_read_ecc *re
 	return ret;
 }
 
+/* Used with GET_RBP_INFO: misc RBP-related status, one OTPMISCREG read per field. */
+static void aspeed_otp_get_rbp_info(struct udevice *dev, struct otp_rbp_info *info)
+{
+	struct aspeed_otp *otp = dev_get_priv(dev);
+
+	info->caliptra_owner_key_id = readl(otp->base + OTP_CALPITRA_OWNER_KEY) & GENMASK(15, 0);
+}
+
 static int aspeed_otp_ioctl(struct udevice *dev, unsigned long request,
 			    void *buf)
 {
@@ -701,6 +709,9 @@ static int aspeed_otp_ioctl(struct udevice *dev, unsigned long request,
 		break;
 	case GET_REGION_PROTECT:
 		aspeed_otp_get_region_protect(dev, (struct otp_region_protect *)buf);
+		break;
+	case GET_RBP_INFO:
+		aspeed_otp_get_rbp_info(dev, (struct otp_rbp_info *)buf);
 		break;
 	default:
 		break;

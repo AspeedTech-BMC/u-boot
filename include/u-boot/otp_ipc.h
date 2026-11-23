@@ -51,6 +51,10 @@
  *                  call, response word1..word4, in the field order given
  *                  in each group's comment below. The caller picks which
  *                  group(s) it needs.
+ * GET_RBP_INFO:    word1's lower 16 bits unused. Response word1 =
+ *                  caliptra_owner_key_id (OTPMISCREG 0x1D0[15:0]) - mirrors
+ *                  struct otp_rbp_info's one field today; more fields may
+ *                  land in later response words as that struct grows.
  */
 
 #define MBOX_OTP_DEVICE_NAME		"mbox-bootmcu-2"
@@ -71,6 +75,7 @@ enum otp_ipc_op {
 	OTP_IPC_OP_GET_ROM_PATCH_VERSION = 8,
 	OTP_IPC_OP_READ_ECC_CODE,
 	OTP_IPC_OP_GET_REGION_PROTECT,
+	OTP_IPC_OP_GET_RBP_INFO,
 };
 
 /*
@@ -120,5 +125,6 @@ int otp_ipc_ecc_set_policy(u32 region, u32 ecc_en);
 int otp_ipc_get_rom_patch_version(u32 *version);
 int otp_ipc_read_ecc_code(u32 addr, u32 *data, u32 *ecc_code);
 int otp_ipc_get_region_protect(u32 group, u32 *out, u32 count);
+int otp_ipc_get_rbp_info(u32 *caliptra_owner_key_id);
 
 #endif /* _OTP_IPC_H */

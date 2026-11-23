@@ -13,6 +13,7 @@ enum otp_ioctl_cmds {
 	SET_ECC_POLICY,
 	GET_OTP_ECC_CODE,	/* read word raw (non-ECC) and return data + OTP_DBG01[5:0] */
 	GET_REGION_PROTECT,	/* read every OTPMISCREG region lock/wen/ren register at once */
+	GET_RBP_INFO,		/* misc RBP status outside the OTP words, see struct otp_rbp_info */
 };
 
 enum otp_ecc_codes {
@@ -109,6 +110,15 @@ struct otp_region_protect {
 	u32 rbp_calip_svn;
 	u32 rbp_calip_keyretire;
 	u32 puf;
+};
+
+/*
+ * Used with GET_RBP_INFO: no input fields, all output. Miscellaneous
+ * RBP-related status that isn't stored as a plain OTP word, each read from
+ * its own OTPMISCREG register - more fields are added here as needed.
+ */
+struct otp_rbp_info {
+	u32 caliptra_owner_key_id;	/* OTPMISCREG 0x1D0[15:0]: REG_CALIPTRA_OWNER_KEY */
 };
 
 #endif /* _OTP_AST2700_H */
