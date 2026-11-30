@@ -3774,15 +3774,20 @@ static int otp_prog_read_current(int mode, int otp_w_offset, u16 *value)
  * word already has data and this region's ECC is active, programming it
  * again would corrupt the parity locked in by whichever write set those
  * bits, with no indication beyond a later ECC read error. Refuse unless the
- * caller passed "force" to force it anyway. Also prints an upfront heads-up
- * whenever this region's ECC is active, even on a first write (no existing
- * data, or "force" given), since the word can never be safely reprogrammed
- * with a different value afterwards.
+ * caller passed "force" to force it anyway. A failed readback (e.g. an
+ * uncorrectable dual-bit ECC error) is treated the same as "already set" on
+ * an ECC-active region - a read failure there usually means the word holds
+ * conflicting data, not that it's empty, so it must not be waved through as
+ * a clean slate. Also prints an upfront heads-up whenever this region's ECC
+ * is active, even on a first write (no existing data, or "force" given),
+ * since the word can never be safely reprogrammed with a different value
+ * afterwards.
  */
 static int otp_pb_check_repeat(int mode, int otp_w_offset, bool force)
 {
 	u16 current = 0;
 	bool ecc_active = false;
+	int read_ret;
 
 	otp_region_ecc_active(mode, &ecc_active);
 	if (ecc_active)
@@ -3793,11 +3798,19 @@ static int otp_pb_check_repeat(int mode, int otp_w_offset, bool force)
 	if (force)
 		return OTP_SUCCESS;
 
-	if (otp_prog_read_current(mode, otp_w_offset, &current) || !current)
+	read_ret = otp_prog_read_current(mode, otp_w_offset, &current);
+	if (!read_ret && !current)
 		return OTP_SUCCESS;
 
 	if (!ecc_active)
 		return OTP_SUCCESS;
+
+	if (read_ret) {
+		printf(ANSI_COLOR_RED
+		       "Warning: word 0x%x failed to read back (likely an uncorrectable ECC error from existing data), ECC active - rewrite would corrupt it. Use \"force\" to override."
+		       ANSI_COLOR_RESET "\n", otp_w_offset);
+		return OTP_FAILURE;
+	}
 
 	printf(ANSI_COLOR_RED
 	       "Warning: word 0x%x=0x%x already set, ECC active - rewrite would corrupt it. Use \"force\" to override."
