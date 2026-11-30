@@ -2801,6 +2801,34 @@ static unsigned char otp_rompatch_v9_hash[] =
 	"\xca\xcb\xb5\x19\x46\xfe\x91\x80\xe8\x31\x8a\xa4\xec\x2f\x92\x5b"
 	"\x28\x90\xec\x15\x31\x43\xca\x5c\x20\x64\xe1\x27\xc0\x9f\x4a\xda";
 
+/*
+ * OTP ROM region alone (0x0~0x3e0), independent of the combined
+ * OTPROM~OTPSEC hash above - lets "otp test prov" pinpoint whether a
+ * mismatch is isolated to ROM itself. Captured from the same provisioned
+ * chip/run as otp_rompatch_v9_hash.
+ */
+static unsigned char otp_rom_hash[] =
+	"\x4b\xce\x29\xaa\xa7\x1d\x15\x7d\x28\x95\xf2\xc2\x1a\x47\x61\xd0"
+	"\xa0\x7b\x30\x35\xff\x3e\xa5\x48\xea\xbf\x14\x04\x0c\x16\x42\x3a"
+	"\xea\x84\xdf\x13\xb1\x8d\x8d\xc2\xf7\xa6\x62\xe1\xee\x66\xf5\x0d";
+
+/*
+ * USR2/USR3 ranges, captured from the same provisioned chip/run as
+ * otp_rompatch_v9_hash. Their address window is runtime-configurable (see
+ * struct otp_region_protect's comment) rather than a fixed offset, so
+ * otp_test_provision() reads start/size from the region-protect registers
+ * before hashing.
+ */
+static unsigned char otp_usr2_hash[] =
+	"\xfe\xfe\xaa\x4d\xb2\xa2\xb0\x91\xbe\x00\x46\xac\x1d\x7f\x84\x85"
+	"\xf3\xd4\xb0\xf2\xfc\xf1\x58\x18\xa7\xe0\xa8\x0d\xf1\xf8\x45\x2e"
+	"\x9a\x6d\x25\xa2\x81\x14\xfd\x9a\x3b\x29\x03\xbc\x03\x72\x8e\x1b";
+
+static unsigned char otp_usr3_hash[] =
+	"\x66\xd1\x07\x7d\x31\xda\x67\x52\x07\x39\x15\x84\xa0\xe4\x2c\x88"
+	"\xb1\x6c\x04\x0e\x46\x83\xea\xce\x64\x4c\x27\xf8\xbc\x84\xd7\xc1"
+	"\x2f\xab\xd6\x74\xa2\xc1\x5c\xb6\x64\xf6\xcf\xb7\x68\x5d\xf4\x0b";
+
 #define OTP_ROM_PATCH_VERSION_ADDR	0x14c02180
 #define OTP_ROM_PATCH_V9		0x3976
 
@@ -3242,21 +3270,51 @@ static int otp_print_protect_info(void)
 	return OTP_SUCCESS;
 }
 
+/* Streams [addr, addr + count) through SHA384 in OTP_IPC_READ_MAX_WORDS
+ * chunks, same read pattern as otp_test_provision()'s OTPROM~OTPSEC hash.
+ */
+static int otp_hash_range(u32 addr, u32 count, u8 *digest)
+{
+	sha512_context ctx;
+	u16 buf[OTP_IPC_READ_MAX_WORDS];
+	int remaining, chunk;
+
+	sha384_starts(&ctx);
+	remaining = count;
+	while (remaining > 0) {
+		chunk = remaining > ARRAY_SIZE(buf) ? ARRAY_SIZE(buf) : remaining;
+		if (otp_read_multi(addr, buf, chunk) != OTP_SUCCESS) {
+			printf("OTP read failed at offset 0x%x\n", addr);
+			return OTP_FAILURE;
+		}
+
+		sha384_update(&ctx, (uint8_t *)buf, chunk * sizeof(buf[0]));
+		addr += chunk;
+		remaining -= chunk;
+	}
+	sha384_finish(&ctx, digest);
+
+	return OTP_SUCCESS;
+}
+
 static int otp_test_provision(void)
 {
 	sha512_context ctx;
+	struct otp_region_protect prot;
 	uint8_t digest[SHA384_SUM_LEN];
 	u16 buf[OTP_IPC_READ_MAX_WORDS];
 	u16 strap_eccbrp = 0, strap_mt_stage = 0;
 	u32 eccbrp_addr, mt_stage_addr;
+	u32 usr2_start, usr2_size, usr3_start, usr3_size;
 	int remaining, chunk;
 	int i, j;
 	int rom_patch_ver;
-	bool rom_patch_ok, hash_ok, otpcal_ok, otppuf_ok, read_failed;
+	bool rom_patch_ok, hash_ok, rom_hash_ok, usr2_hash_ok, usr3_hash_ok;
+	bool otpcal_ok, otppuf_ok, read_failed;
 	struct {
 		const char *name;
 		bool ok;
-	} tests[4];
+	} tests[7];
 	bool all_ok;
 
 	/* Check ROM patch version */
@@ -3318,6 +3376,51 @@ static int otp_test_provision(void)
 			printf("computed digest:\n");
 			buf_print(digest, SHA384_SUM_LEN);
 		}
+	}
+
+	/* OTP ROM region alone - see otp_rom_hash's own comment */
+	rom_hash_ok = (otp_hash_range(ROM_REGION_START_ADDR, OTP_ROM_REGION_SIZE, digest) ==
+		       OTP_SUCCESS) &&
+		      (memcmp(otp_rom_hash, digest, SHA384_SUM_LEN) == 0);
+	if (rom_hash_ok) {
+		printf("ROM hash check passed\n");
+	} else {
+		printf("OTP hash mismatch (ROM)\n");
+		printf("expected digest:\n");
+		buf_print((u8 *)otp_rom_hash, SHA384_SUM_LEN);
+		printf("computed digest:\n");
+		buf_print(digest, SHA384_SUM_LEN);
+	}
+
+	/*
+	 * USR2/USR3 hashes - see otp_usr2_hash's own comment. Address window
+	 * comes from the region-protect registers, not a fixed offset.
+	 */
+	if (otp_get_region_protect(&prot)) {
+		otp_err("Failed to read OTP region-protect registers");
+		usr2_hash_ok = false;
+		usr3_hash_ok = false;
+	} else {
+		usr2_start = USER_REGION_START_ADDR + OTP_PROT_RANGE_START(prot.usr2_range);
+		usr2_size = OTP_PROT_RANGE_SIZE(prot.usr2_range);
+		usr3_start = USER_REGION_START_ADDR + OTP_PROT_RANGE_START(prot.usr3_range);
+		usr3_size = OTP_PROT_RANGE_SIZE(prot.usr3_range);
+
+		usr2_hash_ok = usr2_size &&
+			       otp_hash_range(usr2_start, usr2_size, digest) == OTP_SUCCESS &&
+			       memcmp(otp_usr2_hash, digest, SHA384_SUM_LEN) == 0;
+		if (usr2_hash_ok)
+			printf("USR2 hash check passed\n");
+		else
+			printf("OTP hash mismatch (USR2)\n");
+
+		usr3_hash_ok = usr3_size &&
+			       otp_hash_range(usr3_start, usr3_size, digest) == OTP_SUCCESS &&
+			       memcmp(otp_usr3_hash, digest, SHA384_SUM_LEN) == 0;
+		if (usr3_hash_ok)
+			printf("USR3 hash check passed\n");
+		else
+			printf("OTP hash mismatch (USR3)\n");
 	}
 
 	/* OTPCAL per-field validation */
@@ -3388,10 +3491,16 @@ static int otp_test_provision(void)
 	tests[0].ok = rom_patch_ok;
 	tests[1].name = "OTPROM~OTPSEC hash";
 	tests[1].ok = hash_ok;
-	tests[2].name = "OTPCAL region";
-	tests[2].ok = otpcal_ok;
-	tests[3].name = "OTPPUF region";
-	tests[3].ok = otppuf_ok;
+	tests[2].name = "ROM hash";
+	tests[2].ok = rom_hash_ok;
+	tests[3].name = "USR2 hash";
+	tests[3].ok = usr2_hash_ok;
+	tests[4].name = "USR3 hash";
+	tests[4].ok = usr3_hash_ok;
+	tests[5].name = "OTPCAL region";
+	tests[5].ok = otpcal_ok;
+	tests[6].name = "OTPPUF region";
+	tests[6].ok = otppuf_ok;
 
 	all_ok = true;
 	printf("\n=== OTP Provision Test Summary ===\n");
