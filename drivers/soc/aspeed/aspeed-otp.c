@@ -490,6 +490,35 @@ static int otp_read_data(struct udevice *dev, u32 offset, u16 *data)
 	return ret;
 }
 
+/*
+ * Raw read that bypasses ECC decode/correction, used when a caller needs the
+ * actual stored bits regardless of whether they're currently ECC-consistent.
+ * otp_read_data() would apply ECC decode whenever the region has ECC active
+ * and fail outright (uncorrectable ECC error) on a word that was burned
+ * before ECC was turned on for it - exactly the word a caller comparing
+ * against a pending program value needs to be able to read back. No
+ * restore-to-default call afterward - unlike otp_read_data(), this is a
+ * standalone raw read, not part of the normal read path other code relies
+ * on being left in its default ECC config.
+ */
+static int otp_read_data_raw(struct udevice *dev, u32 offset, u16 *data)
+{
+	struct aspeed_otp *otp = dev_get_priv(dev);
+	int ret;
+
+	otp_set_dap_vrr_default(dev);
+
+	writel(offset, otp->base + OTP_ADDR);
+	otp_ecc_cfg(dev, false, true);
+
+	writel(OTP_CMD_READ, otp->base + OTP_CMD);
+	ret = wait_complete(dev);
+	if (!ret)
+		data[0] = readl(otp->base + OTP_RDATA);
+
+	return ret;
+}
+
 int otp_prog_data(struct udevice *dev, u32 offset, u16 data)
 {
 	struct aspeed_otp *otp = dev_get_priv(dev);
@@ -512,6 +541,14 @@ int otp_prog_multi_data(struct udevice *dev, u32 offset, u32 *data, int count)
 {
 	struct aspeed_otp *otp = dev_get_priv(dev);
 	int ret;
+
+	/*
+	 * Only 4 WDATA registers (WDATA_0..WDATA_3) exist per OTP_CMD_PROG_MULTI;
+	 * a larger count would writel() past OTP_WDATA_3 into OTP_STATUS and
+	 * whatever follows it.
+	 */
+	if (count > 4)
+		return -EINVAL;
 
 	writel(otp_region_ecc_active(otp, offset), otp->base + OTP_ECC_EN);
 	writel(0x0, otp->base + OTP_PMC_CQ);
@@ -548,14 +585,52 @@ static int aspeed_otp_read(struct udevice *dev, int offset,
 static int aspeed_otp_write(struct udevice *dev, int offset,
 			    const void *buf, int size)
 {
+	struct aspeed_otp *otp = dev_get_priv(dev);
 	u32 *data32 = (u32 *)buf;
 	u16 *data = (u16 *)buf;
 	int ret;
 
-	if (size == 1)
+	/* size==0 would still burn stale OTP_WDATA_0..3 left from a prior call */
+	if (size == 0)
+		return -EINVAL;
+
+	if (size == 1) {
+		/* A value of 0 sets no bits (OTP only burns 0->1) and may have side effects */
+		if (data[0] == 0)
+			return 0;
+
+		/*
+		 * Only matters for ECC regions: programming over a mismatched
+		 * existing value ORs stale bits into the stored word and leaves
+		 * its ECC code inconsistent, which surfaces later as an
+		 * uncorrectable ECC error on read.
+		 *
+		 * Reads raw (bypassing ECC decode) rather than via
+		 * otp_read_data(): a word burned before ECC was turned on for
+		 * this region has no valid ECC code yet, so an ECC-decoded
+		 * read would fail outright here and block a legitimate
+		 * catch-up burn before the mismatch check even runs.
+		 */
+		if (otp_region_ecc_active(otp, offset)) {
+			u16 rdata;
+
+			ret = otp_read_data_raw(dev, offset, &rdata);
+			if (ret)
+				return ret;
+
+			if (rdata != 0 && rdata != data[0]) {
+				printf("%s: 0x%x holds 0x%x, prog 0x%x would corrupt ECC\n",
+				       __func__, offset, rdata, data[0]);
+				return -EEXIST;
+			}
+		}
+
 		ret = otp_prog_data(dev, offset, data[0]);
-	else
+	} else if (size % 2 != 0) {
+		ret = -EINVAL;
+	} else {
 		ret = otp_prog_multi_data(dev, offset, data32, size / 2);
+	}
 
 	if (ret)
 		printf("%s: prog failed\n", __func__);
@@ -636,15 +711,12 @@ static void aspeed_otp_get_region_protect(struct udevice *dev, struct otp_region
 static int aspeed_otp_read_ecc_code(struct udevice *dev, struct otp_read_ecc *req)
 {
 	struct aspeed_otp *otp = dev_get_priv(dev);
+	u16 rdata;
 	int ret;
 
-	otp_set_dap_vrr_default(dev);
-	writel(req->offset, otp->base + OTP_ADDR);
-	otp_ecc_cfg(dev, false, true);
-	writel(OTP_CMD_READ, otp->base + OTP_CMD);
-	ret = wait_complete(dev);
+	ret = otp_read_data_raw(dev, req->offset, &rdata);
 	if (!ret) {
-		req->data = (u16)readl(otp->base + OTP_RDATA);
+		req->data = rdata;
 		req->ecc_code = readl(otp->base + OTP_DBG01) & GENMASK(5, 0);
 	}
 
