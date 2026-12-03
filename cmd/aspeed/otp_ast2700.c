@@ -2164,7 +2164,7 @@ static int otp_region_ecc_active(int mode, bool *active)
 }
 
 static int otp_prog_image_region(struct otp_image_layout *image_layout, enum otp_region region_type,
-				 bool force)
+				 bool force, bool reprog)
 {
 	int (*otp_read_func)(u32 offset, u16 *data);
 	u16 otp_value;
@@ -2172,7 +2172,7 @@ static int otp_prog_image_region(struct otp_image_layout *image_layout, enum otp
 	int size, w_region_size;
 	int ret;
 	bool ecc_active;
-	int n_blank = 0, n_matched = 0, n_programmed = 0;
+	int n_blank = 0, n_matched = 0, n_programmed = 0, n_reprogrammed = 0;
 
 	otp_region_ecc_active(region_type, &ecc_active);
 
@@ -2226,6 +2226,8 @@ static int otp_prog_image_region(struct otp_image_layout *image_layout, enum otp
 
 	printf("Start Programing...\n");
 	for (int i = 0; i < size / 2; i++) {
+		bool already_matches = false;
+
 		if (buf[i] == 0) {
 			n_blank++;
 			continue;
@@ -2241,12 +2243,23 @@ static int otp_prog_image_region(struct otp_image_layout *image_layout, enum otp
 			/* Unknown prior value - treat as blank so it still gets programmed below. */
 			otp_value = 0;
 		} else if (otp_value == buf[i]) {
-			/* Already set to the target value - nothing to do, not a conflict. */
-			n_matched++;
-			continue;
+			/* Already set to the target value - not a conflict. Normally
+			 * nothing left to do; with "reprog" re-assert the same value
+			 * anyway (e.g. to confirm/soak an already-good burn).
+			 */
+			if (!reprog) {
+				n_matched++;
+				continue;
+			}
+			already_matches = true;
 		}
 
-		if (otp_value) {
+		/*
+		 * Skipped when re-asserting an unchanged value (already_matches):
+		 * that's not an overwrite, so it can't corrupt ECC parity the way
+		 * writing a genuinely different value on top of it could.
+		 */
+		if (otp_value && !already_matches) {
 			if (ecc_active && !force) {
 				printf("ERROR: OTP region w_offset [0x%x]=0x%x already programmed and this\n",
 				       i, otp_value);
@@ -2265,10 +2278,14 @@ static int otp_prog_image_region(struct otp_image_layout *image_layout, enum otp
 			printf("%s: Prog Failed, ret:0x%x\n", __func__, ret);
 			return ret;
 		}
-		n_programmed++;
+
+		if (already_matches)
+			n_reprogrammed++;
+		else
+			n_programmed++;
 	}
-	printf("Done: %d already matched, %d programmed, %d blank in image (of %d words)\n",
-	       n_matched, n_programmed, n_blank, w_region_size);
+	printf("Done: %d already matched, %d programmed, %d reprogrammed, %d blank in image (of %d words)\n",
+	       n_matched, n_programmed, n_reprogrammed, n_blank, w_region_size);
 
 	return OTP_SUCCESS;
 }
@@ -2489,7 +2506,7 @@ static void otp_prog_check_wp(const char *region_name, bool protected, bool skip
 }
 
 static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_wp,
-			  u32 region_filter)
+			  u32 region_filter, bool reprog)
 {
 	struct otp_image_layout image_layout;
 	struct otpstrap_status otpstrap[32];
@@ -2700,7 +2717,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 
 	if (regions & OTP_INC_ROM) {
 		printf("programing rom region ...\n");
-		ret = otp_prog_image_region(&image_layout, OTP_REGION_ROM, force);
+		ret = otp_prog_image_region(&image_layout, OTP_REGION_ROM, force, reprog);
 		if (ret) {
 			otp_err("OTP prog: rom region programming failed");
 			return ret;
@@ -2709,7 +2726,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	}
 	if (regions & OTP_INC_RBP) {
 		printf("programing rbp region ...\n");
-		ret = otp_prog_image_region(&image_layout, OTP_REGION_RBP, force);
+		ret = otp_prog_image_region(&image_layout, OTP_REGION_RBP, force, reprog);
 		if (ret) {
 			otp_err("OTP prog: rbp region programming failed");
 			return ret;
@@ -2718,7 +2735,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	}
 	if (regions & OTP_INC_SECURE) {
 		printf("programing secure region ...\n");
-		ret = otp_prog_image_region(&image_layout, OTP_REGION_SECURE, force);
+		ret = otp_prog_image_region(&image_layout, OTP_REGION_SECURE, force, reprog);
 		if (ret) {
 			otp_err("OTP prog: secure region programming failed");
 			return ret;
@@ -2727,7 +2744,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	}
 	if (regions & OTP_INC_CONFIG) {
 		printf("programing configuration region ...\n");
-		ret = otp_prog_image_region(&image_layout, OTP_REGION_CONF, force);
+		ret = otp_prog_image_region(&image_layout, OTP_REGION_CONF, force, reprog);
 		if (ret != 0) {
 			otp_err("OTP prog: config region programming failed");
 			return ret;
@@ -2754,7 +2771,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	}
 	if (regions & OTP_INC_CALIPTRA) {
 		printf("programing caliptra region ...\n");
-		ret = otp_prog_image_region(&image_layout, OTP_REGION_CALIPTRA, force);
+		ret = otp_prog_image_region(&image_layout, OTP_REGION_CALIPTRA, force, reprog);
 		if (ret != 0) {
 			otp_err("OTP prog: caliptra region programming failed");
 			return ret;
@@ -2763,7 +2780,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	}
 	if (regions & OTP_INC_USER) {
 		printf("programing user region ...\n");
-		ret = otp_prog_image_region(&image_layout, OTP_REGION_USER, force);
+		ret = otp_prog_image_region(&image_layout, OTP_REGION_USER, force, reprog);
 		if (ret != 0) {
 			otp_err("OTP prog: user region programming failed");
 			return ret;
@@ -3658,6 +3675,8 @@ static int do_otpprog(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 	int nconfirm = 0;
 	bool force = false;
 	bool skip_wp = false;
+	/* re-assert a word already equal to the image's value instead of skipping it */
+	bool reprog = false;
 	/* <region>: program only this one OTP_INC_* region out of the image instead of all of it */
 	u32 region_filter = 0;
 	int next = 1;
@@ -3669,6 +3688,8 @@ static int do_otpprog(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 			force = true;
 		else if (!strcmp(argv[next], "skip-wp"))
 			skip_wp = true;
+		else if (!strcmp(argv[next], "reprog"))
+			reprog = true;
 		else if (!strcmp(argv[next], "rom"))
 			region_filter = OTP_INC_ROM;
 		else if (!strcmp(argv[next], "rbp"))
@@ -3696,7 +3717,7 @@ static int do_otpprog(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 	}
 
 	addr = simple_strtoul(argv[next], NULL, 16);
-	ret = otp_prog_image(addr, nconfirm, force, skip_wp, region_filter);
+	ret = otp_prog_image(addr, nconfirm, force, skip_wp, region_filter, reprog);
 
 	if (ret == OTP_SUCCESS)
 		return CMD_RET_SUCCESS;
@@ -5229,7 +5250,7 @@ cleanup:
 static struct cmd_tbl cmd_otp[] = {
 	U_BOOT_CMD_MKENT(version, 1, 0, do_otpver, "", ""),
 	U_BOOT_CMD_MKENT(read, 4, 0, do_otpread, "", ""),
-	U_BOOT_CMD_MKENT(prog, 6, 0, do_otpprog, "", ""),
+	U_BOOT_CMD_MKENT(prog, 7, 0, do_otpprog, "", ""),
 	U_BOOT_CMD_MKENT(pb, 8, 0, do_otppb, "", ""),
 	U_BOOT_CMD_MKENT(patch, 5, 0, do_otppatch, "", ""),
 	U_BOOT_CMD_MKENT(ecc, 5, 0, do_otpecc, "", ""),
@@ -5389,11 +5410,12 @@ U_BOOT_CMD(otp, 9, 0,  do_ast_otp,
 	   "    (OTPRBP_STRAP_LSB/MSB_BK) when \"final\" is passed, since the value can still change\n"
 	   "    on a later \"strap\" call and the shadow can't be un-set once burned; \"shadow\"/\n"
 	   "    \"no-shadow\" force the shadow mirroring on/off instead of auto-detecting (for testing)\n"
-	   "otp <dev> prog [o] [force] [skip-wp] [rom|rbp|conf|strap|strap-ext|s-data|cptra|u-data] <addr>\n"
+	   "otp <dev> prog [o] [force] [skip-wp] [reprog] [rom|rbp|conf|strap|strap-ext|s-data|cptra|u-data] <addr>\n"
 	   "otp <dev> prog: \"o\" skips \"type YES\"; \"force\" overrides the refusal to rewrite an\n"
 	   "    ECC-active region whose existing data conflicts with the image; \"skip-wp\" continues\n"
 	   "    past a region's static write-protect fuse instead of aborting (prints a warning) - it\n"
 	   "    does not affect the separate strap writability check (protected/exhausted bits);\n"
+	   "    \"reprog\" re-asserts a word already equal to the image's value instead of skipping it;\n"
 	   "    naming one region only programs that region out of the image instead of every region\n"
 	   "    the image includes (error if the image doesn't include it)\n"
 	   "otp <dev> info key|rbp|conf|strap|strap-ext|rompatch|mt-stage|hsm|prot\n"
