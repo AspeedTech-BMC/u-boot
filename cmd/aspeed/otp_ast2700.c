@@ -1634,81 +1634,6 @@ static void otp_print_strap_ext_info(void)
 	}
 }
 
-static int otp_patch_prog(u64 addr, u32 offset, u32 size)
-{
-	int ret = 0;
-	u32 val;
-
-	printf("%s: addr:0x%llx, offset:0x%x, size:0x%x\n", __func__,
-	       addr, offset, size);
-
-	for (int i = 0; i < size / 2; i++) {
-		val = readl((uintptr_t)addr + i * 4);
-		printf("read 0x%llx = 0x%x..., prog into OTP addr 0x%x\n",
-		       addr + i * 4, val, offset + i * 2);
-		ret += otp_prog(offset + i * 2, val & GENMASK(15, 0));
-		ret += otp_prog(offset + i * 2 + 1, (val >> 16) & GENMASK(15, 0));
-	}
-
-	return ret;
-}
-
-static int otp_patch_enable_pre(u16 offset, size_t size)
-{
-	int ret;
-
-	/* Set location - OTPCFG4[10:1] */
-	ret = otp_prog_data(OTP_REGION_CONF, 4, 1, offset, 1, true);
-	if (ret) {
-		printf("%s: Prog location Failed, ret:0x%x\n", __func__, ret);
-		return ret;
-	}
-
-	/* Set Size - OTPCFG5[9:0] */
-	ret = otp_prog_data(OTP_REGION_CONF, 5, 0, size, 1, true);
-	if (ret) {
-		printf("%s: Prog size Failed, ret:0x%x\n", __func__, ret);
-		return ret;
-	}
-
-	/* enable pre_otp_patch_vld - OTPCFG4[0] */
-	ret = otp_prog_data(OTP_REGION_CONF, 4, 0, 1, 1, true);
-	if (ret) {
-		printf("%s: Enable pre_otp_patch_vld Failed, ret:0x%x\n", __func__, ret);
-		return ret;
-	}
-
-	return 0;
-}
-
-static int otp_patch_enable_post(u16 offset, size_t size)
-{
-	int ret;
-
-	/* Set location - OTPCFG6[10:1] */
-	ret = otp_prog_data(OTP_REGION_CONF, 6, 1, offset, 1, true);
-	if (ret) {
-		printf("%s: Prog location Failed, ret:0x%x\n", __func__, ret);
-		return ret;
-	}
-
-	/* Set Size - OTPCFG7[9:0] */
-	ret = otp_prog_data(OTP_REGION_CONF, 7, 0, size, 1, true);
-	if (ret) {
-		printf("%s: Prog size Failed, ret:0x%x\n", __func__, ret);
-		return ret;
-	}
-
-	/* enable pre_otp_patch_vld - OTPCFG6[0] */
-	ret = otp_prog_data(OTP_REGION_CONF, 6, 0, 1, 1, true);
-	if (ret) {
-		printf("%s: Enable post_otp_patch_vld Failed, ret:0x%x\n", __func__, ret);
-		return ret;
-	}
-
-	return 0;
-}
-
 static void do_hash(const void *data, int data_len, const char *algo_name, uint8_t *value)
 {
 	struct hash_algo *algo;
@@ -3664,49 +3589,6 @@ static int do_otpread(struct cmd_tbl *cmdtp, int flag, int argc, char *const arg
 	return CMD_RET_USAGE;
 }
 
-static int do_otppatch(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
-{
-	phys_addr_t addr;
-	u32 offset;
-	size_t size;
-	int ret;
-
-	if (argc != 5)
-		return CMD_RET_USAGE;
-
-	/* Drop the cmd */
-	argc--;
-	argv++;
-
-	if (!strcmp(argv[0], "prog")) {
-		addr = simple_strtoul(argv[1], NULL, 16);
-		offset = simple_strtoul(argv[2], NULL, 16);
-		size = simple_strtoul(argv[3], NULL, 16);
-
-		ret = otp_patch_prog((u64)addr, offset, (u32)size);
-
-	} else if (!strcmp(argv[0], "enable")) {
-		offset = simple_strtoul(argv[2], NULL, 16);
-		size = simple_strtoul(argv[3], NULL, 16);
-
-		if (!strcmp(argv[1], "pre"))
-			ret = otp_patch_enable_pre(offset, size);
-
-		else if (!strcmp(argv[1], "post"))
-			ret = otp_patch_enable_post(offset, size);
-
-		else
-			return CMD_RET_USAGE;
-	}
-
-	if (ret == OTP_SUCCESS)
-		return CMD_RET_SUCCESS;
-	else if (ret == OTP_FAILURE)
-		return CMD_RET_FAILURE;
-	else
-		return CMD_RET_USAGE;
-}
-
 static int do_otpprog(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 {
 	phys_addr_t addr;
@@ -5318,7 +5200,6 @@ static struct cmd_tbl cmd_otp[] = {
 	U_BOOT_CMD_MKENT(read, 4, 0, do_otpread, "", ""),
 	U_BOOT_CMD_MKENT(prog, 7, 0, do_otpprog, "", ""),
 	U_BOOT_CMD_MKENT(pb, 8, 0, do_otppb, "", ""),
-	U_BOOT_CMD_MKENT(patch, 5, 0, do_otppatch, "", ""),
 	U_BOOT_CMD_MKENT(ecc, 5, 0, do_otpecc, "", ""),
 	U_BOOT_CMD_MKENT(info, 3, 0, do_otpinfo, "", ""),
 	U_BOOT_CMD_MKENT(test, 2, 0, do_otptest, "", ""),
@@ -5485,8 +5366,6 @@ U_BOOT_CMD(otp, 9, 0,  do_ast_otp,
 	   "    naming one region only programs that region out of the image instead of every region\n"
 	   "    the image includes (error if the image doesn't include it)\n"
 	   "otp <dev> info key|rbp|conf|strap|strap-ext|rompatch|mt-stage|hsm|prot\n"
-	   "otp <dev> patch prog <dram_addr> <otp_w_offset> <w_count>\n"
-	   "otp <dev> patch enable pre|post <otp_start_w_offset> <w_count>\n"
 	   "otp <dev> ecc status|tmp-enable|tmp-disable\n"
 	   "otp <dev> ecc enable [o] (permanently burns the OTP strap ECC-enable fuse)\n"
 	   "otp <dev> ecc policy dump\n"
