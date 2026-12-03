@@ -4363,16 +4363,43 @@ static int do_otppb(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 
 			ret = otp_strap_bit_confirm(&otpstrap[bit_offset], bit_offset, value, 0);
 			if (ret == OTP_PROG_SKIP) {
+				int prev_option = otpstrap[bit_offset].writeable_option - 1;
+
 				/*
-				 * Value already matches - nothing to burn, but
-				 * "final" must still reach the shadow-burn step
-				 * below instead of exiting here.
+				 * Value already matches - unlike a bulk image
+				 * burn, "pb" always reinforces it when safe
+				 * (value==1, not protected, and the slot behind
+				 * writeable_option-1 actually reads 1 - options
+				 * aren't guaranteed to be consumed strictly in
+				 * order, so this is checked against the real
+				 * option_value[] rather than assumed, to avoid
+				 * landing on the STRAP write-protect words
+				 * instead). Back writeable_option up to that
+				 * slot so the address calc below lands there,
+				 * not the next unused one (which would flip the
+				 * value).
 				 */
-				skip_prog = true;
+				if (value == 1 && !otpstrap[bit_offset].protected &&
+				    prev_option >= 0 &&
+				    otpstrap[bit_offset].option_value[prev_option] == 1) {
+					otpstrap[bit_offset].writeable_option = prev_option;
+					printf("\tReinforcing OPTION[0x%X].\n", prev_option);
+				} else {
+					/*
+					 * Nothing to reinforce (value==0,
+					 * protected, or no burned slot found
+					 * behind it) and nothing to burn, but
+					 * "final" must still reach the shadow-burn
+					 * step below instead of exiting here.
+					 */
+					skip_prog = true;
+				}
 				ret = OTP_SUCCESS;
 			} else if (ret != OTP_SUCCESS) {
 				return ret;
-			} else {
+			}
+
+			if (!skip_prog) {
 				// assign writable otp address
 				if (bit_offset < 16) {
 					otp_addr = 2 + otpstrap[bit_offset].writeable_option * 2;
