@@ -1489,7 +1489,7 @@ static int otp_strap_bit_confirm(struct otpstrap_status *otpstrap, int offset, i
 
 	if (value == otpstrap->value) {
 		if (!pbit) {
-			printf("\tThe value is same as before, skip it.\n");
+			printf("\tValue already matches.\n");
 			return OTP_PROG_SKIP;
 		}
 		printf("\tThe value is same as before.\n");
@@ -1499,12 +1499,14 @@ static int otp_strap_bit_confirm(struct otpstrap_status *otpstrap, int offset, i
 	}
 
 	if (otpstrap->protected == 1 && prog_flag) {
-		printf("\tThis bit is protected and is not writable\n");
+		printf("\tThis bit is protected and is not writable (current=0x%X, requested=0x%X)\n",
+		       otpstrap->value, value);
 		return OTP_FAILURE;
 	}
 
 	if (otpstrap->remain_times == 0 && prog_flag) {
-		printf("\tThis bit has no remaining chance to write.\n");
+		printf("\tThis bit has no remaining chance to write (current=0x%X, requested=0x%X)\n",
+		       otpstrap->value, value);
 		return OTP_FAILURE;
 	}
 
@@ -2304,7 +2306,7 @@ static bool otp_strap_shadow_resolve(enum otp_strap_shadow_opt opt)
 }
 
 static int otp_prog_strap_image(struct otp_image_layout *image_layout,
-				struct otpstrap_status *otpstrap)
+				struct otpstrap_status *otpstrap, bool reprog)
 {
 	u32 *strap;
 	u32 *strap_pro;
@@ -2314,8 +2316,8 @@ static int otp_prog_strap_image(struct otp_image_layout *image_layout,
 	int prog_flag = 0;
 	int bit_offset;
 	int ret;
-	int n_matched = 0, n_programmed = 0, n_failed = 0;
-	int n_pbit_matched = 0, n_pbit_programmed = 0;
+	int n_matched = 0, n_programmed = 0, n_failed = 0, n_value_reprogrammed = 0;
+	int n_pbit_matched = 0, n_pbit_programmed = 0, n_pbit_reprogrammed = 0;
 
 	strap = (u32 *)image_layout->strap;
 	strap_pro = strap + 1;
@@ -2356,9 +2358,41 @@ static int otp_prog_strap_image(struct otp_image_layout *image_layout,
 			n_programmed++;
 		} else {
 			n_matched++;
+
+			/*
+			 * writeable_option-1 is normally the slot holding the
+			 * 1 behind value==1 - writing writeable_option itself
+			 * would flip the value instead. Not guaranteed, so
+			 * verify against option_value[] rather than assume it:
+			 * a wrong guess could wrap into the STRAP write-protect
+			 * words instead. Skipped (with a warning) otherwise.
+			 */
+			if (reprog && bit == 1 && !otpstrap[i].protected) {
+				int prev_option = otpstrap[i].writeable_option - 1;
+
+				if (prev_option < 0 || otpstrap[i].option_value[prev_option] != 1) {
+					printf("Warning: OTPSTRAP[0x%x] value==1 but no burned option slot found behind it - skipping reinforcement\n",
+					       i);
+				} else {
+					u32 prev_w_offset = i < 16 ? prev_option * 2 + 2 :
+								      prev_option * 2 + 3;
+
+					ret = otp_prog_data(OTP_REGION_STRAP, prev_w_offset,
+							    bit_offset, 1, 1, false);
+					if (ret)
+						return OTP_FAILURE;
+					n_value_reprogrammed++;
+				}
+			}
 		}
 
-		if (pbit && !otpstrap[i].protected) {
+		/*
+		 * The protect bit, unlike the value bit above, lives at one
+		 * fixed word/bit location rather than a new slot per flip, so
+		 * re-burning it when already set is directly the same safe
+		 * no-op as RBP/CONF/etc's reprog - no "previous slot" needed.
+		 */
+		if (pbit && (!otpstrap[i].protected || reprog)) {
 			if (i < 16)
 				w_offset = 0;
 			else
@@ -2367,7 +2401,11 @@ static int otp_prog_strap_image(struct otp_image_layout *image_layout,
 			ret = otp_prog_data(OTP_REGION_STRAP, w_offset, bit_offset, pbit, 1, false);
 			if (ret)
 				return OTP_FAILURE;
-			n_pbit_programmed++;
+
+			if (otpstrap[i].protected)
+				n_pbit_reprogrammed++;
+			else
+				n_pbit_programmed++;
 		} else if (pbit) {
 			n_pbit_matched++;
 		}
@@ -2378,8 +2416,9 @@ static int otp_prog_strap_image(struct otp_image_layout *image_layout,
 	 * functions' "Done:") since this is a summary of what happened, not
 	 * a declaration of success - fail may still force OTP_FAILURE below.
 	 */
-	printf("Summary: %d already matched, %d programmed, %d failed (of %d bits); protect bits: %d already protected, %d newly protected\n",
-	       n_matched, n_programmed, n_failed, 32, n_pbit_matched, n_pbit_programmed);
+	printf("Summary: %d already matched (%d reprogrammed), %d programmed, %d failed (of %d bits); protect bits: %d already protected, %d newly protected, %d reprogrammed\n",
+	       n_matched, n_value_reprogrammed, n_programmed, n_failed, 32, n_pbit_matched,
+	       n_pbit_programmed, n_pbit_reprogrammed);
 
 	if (fail == 1)
 		return OTP_FAILURE;
@@ -2753,7 +2792,7 @@ static int otp_prog_image(phys_addr_t addr, int nconfirm, bool force, bool skip_
 	}
 	if (regions & OTP_INC_STRAP) {
 		printf("programing strap region ...\n");
-		ret = otp_prog_strap_image(&image_layout, otpstrap);
+		ret = otp_prog_strap_image(&image_layout, otpstrap, reprog);
 		if (ret != 0) {
 			otp_err("OTP prog: strap region programming failed");
 			return ret;
